@@ -1,6 +1,7 @@
 // Browser-measured graphic quality: rendered glyph boxes, arrow shafts, label
 // clearance and icon geometry. Static checks estimate text width from character
 // counts; these checks read the geometry the browser actually painted.
+import { measureLifecycleLabelOcclusion } from '../fork/lifecycle-label-clearance.mjs';
 
 export const GRAPHIC_QUALITY_THRESHOLDS = Object.freeze({
   nodeTextPaddingX: 4,
@@ -15,6 +16,7 @@ export const GRAPHIC_QUALITY_CODES = Object.freeze({
   arrow: 'viewer/arrow-visible-length',
   label: 'viewer/label-clearance',
   icon: 'viewer/icon-geometry',
+  routeLabel: 'viewer/lifecycle-label-route-overlap',
 });
 
 const MAX_DIAGNOSTICS_PER_CODE = 20;
@@ -256,7 +258,8 @@ const MEASURE_SCRIPT = `(async function (T) {
     });
   }
 
-  var counts = { nodeText: 0, arrow: 0, label: 0, icon: 0 };
+  issues.push(...(${measureLifecycleLabelOcclusion.toString()})(svg, { visible: visible, box: box, edgeOwner: edgeOwner, text: text }));
+  var counts = { nodeText: 0, arrow: 0, label: 0, icon: 0, routeLabel: 0 };
   issues.forEach(function (issue) { counts[issue.check] += 1; });
   return { profile: profile, thresholds: T, counts: counts, issueCount: issues.length, issues: issues.slice(0, ${MAX_RECORDED_ISSUES}) };
 })`;
@@ -274,7 +277,7 @@ export const GRAPHIC_QUALITY_SCRIPT = `(async function (T) {
     api.set(api.keys[i]);
     var result = await measure(T);
     if (!result) continue;
-    if (!merged) merged = { profile: result.profile, thresholds: T, counts: { nodeText: 0, arrow: 0, label: 0, icon: 0 }, issueCount: 0, issues: [], combinations: api.keys.length };
+    if (!merged) merged = { profile: result.profile, thresholds: T, counts: { nodeText: 0, arrow: 0, label: 0, icon: 0, routeLabel: 0 }, issueCount: 0, issues: [], combinations: api.keys.length };
     result.issues.forEach(function (issue) {
       var id = JSON.stringify(issue);
       if (seen[id]) return;
@@ -321,6 +324,13 @@ function describe(issue) {
         ? `The ${issue.label} "${issue.text}" of ${who} overlaps ${obstacle}.`
         : `The ${issue.label} "${issue.text}" of ${who} is ${issue.gap}px from ${obstacle}.`,
       fix: `move the label or the ${issue.obstacle.kind} until they are at least ${issue.required}px apart`,
+    };
+  }
+  if (issue.check === 'routeLabel') {
+    const route = issue.obstacle.id || `${issue.obstacle.from} -> ${issue.obstacle.to}`;
+    return {
+      message: `The label or background of ${who} obscures transition ${route}.`,
+      fix: 'move the label and its background clear of every transition, including its own self-loop; preserve the text and the complete route',
     };
   }
   const iconMessages = {

@@ -9,6 +9,7 @@ import { brandLabelFitWidth, brandMarkFor, brandMetadataFor, brandTopRailProblem
 import { translateMessage as i18nText } from '../shared/i18n.mjs';
 import { DESKTOP_READER_DIAGRAM_WIDTH, MIN_PROJECTED_NODE_TEXT_PX } from '../shared/desktop-readability.mjs';
 import { asArray, rectsOverlap, segmentRectClearance, roundedPath, routePointsValue, arrowClassMap, edgeLabelAccent } from '../shared/geometry.mjs';
+import { clearLifecycleLabels } from '../fork/lifecycle-label-clearance.mjs';
 
 // Lifecycle v3 draws one shape: the main path as a left-to-right row, loops
 // back to earlier phases as arcs above it, and every other state (exits,
@@ -480,7 +481,7 @@ function layout({ spineGap, rowGap, drop, firstTrack, ports: portMode }) {
   }
 
   const stateRight = Math.max(...[...states.values()].map((state) => state.x + state.width));
-  const placed = placeLabels({ routes, contentRight: stateRight });
+  const placed = clearLifecycleLabels(lifecycle.meta, placeLabels({ routes, contentRight: stateRight }), { routes, states, contentRight: stateRight });
   const boxes = [...states.values(), ...placed.placedLabels.values()];
   const contentBottom = Math.max(
     ...boxes.map((box) => box.y + box.height),

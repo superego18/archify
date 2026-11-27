@@ -41,4 +41,5 @@ export const browserTestFiles = [
   'sequence-segment-contrast-browser.test.mjs',
   'graphic-quality-browser.test.mjs',
   'fork-variants-browser.test.mjs',
+  'fork-lifecycle-label-clearance-browser.test.mjs',
 ];
