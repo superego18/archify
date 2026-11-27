@@ -601,6 +601,26 @@ function pointLiesOnSegment(point, start, end) {
     && point[1] <= Math.max(start[1], end[1]) + epsilon;
 }
 
+// A bend meeting another route's interior can look like a branch even when
+// no pair of segment interiors forms a proper X. Keep actual route endpoints
+// out of this geometric query; callers decide which relationships are allowed
+// to share junctions. Collinear corridors remain a separate quality measure.
+export function polylineBendContacts(left, right) {
+  const contacts = [];
+  const near = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]) <= 0.0001;
+  for (const [points, other] of [[left, right], [right, left]]) {
+    if (other.length < 2) continue;
+    for (let index = 1; index < points.length - 1; index += 1) {
+      const point = points[index];
+      if (Math.abs(crossProduct(points[index - 1], point, points[index + 1])) <= 0.0001
+        || near(point, other[0]) || near(point, other.at(-1))) continue;
+      if (other.slice(1).some((end, segment) => pointLiesOnSegment(point, other[segment], end))
+        && !contacts.some(otherPoint => near(point, otherPoint))) contacts.push(point);
+    }
+  }
+  return contacts;
+}
+
 // Authored shared endpoints retain their junction interpretation by default.
 // Renderers can opt their automatic routes into proper interior X checks;
 // endpoint touches and collinear trunks still are not proper crossings.
@@ -614,6 +634,8 @@ export function cleanCrossingProblems({
   profileIsAuthoritative = false,
   mergeForwardCollinearWaypoints = false,
   includeSharedEndpoints = () => false,
+  visiblePathFor,
+  visibleCrossingFor,
   crossingResolved = () => false,
   warnInStandard = false,
   onDiagnostic = recordDiagnostic,
@@ -623,14 +645,16 @@ export function cleanCrossingProblems({
   if (severity === 'warning' && !warnInStandard) return [];
   const routed = asArray(relations).map((relation, index) => {
     if (!relation || !endpointIds.has(relation.from) || !endpointIds.has(relation.to)) return null;
-    const points = pathFor(relation)?.points;
+    const path = pathFor(relation);
+    const points = path?.points;
     if (!Array.isArray(points) || points.length < 2) return null;
     if (!points.every((point) => Array.isArray(point) && point.length === 2 && isFinitePoint(...point))) return null;
     return {
       relation,
       index,
       points,
-      analysisSegments: mergeForwardCollinearWaypoints
+      visiblePath: visiblePathFor?.(path, relation),
+      analysisSegments: visiblePathFor ? [] : mergeForwardCollinearWaypoints
         ? forwardCollinearAnalysisSegments(points)
         : authoredAnalysisSegments(points),
     };
@@ -644,7 +668,7 @@ export function cleanCrossingProblems({
       if ([left.relation.from, left.relation.to].some((id) => id === right.relation.from || id === right.relation.to)
           && !includeSharedEndpoints(left.relation, right.relation)) continue;
 
-      let hit = null;
+      let hit = left.visiblePath && right.visiblePath ? visibleCrossingFor(left.visiblePath, right.visiblePath) : null;
       for (const leftSegment of left.analysisSegments) {
         if (hit) break;
         for (const rightSegment of right.analysisSegments) {
@@ -1505,6 +1529,82 @@ export function anchor(rect, side) {
   }
 }
 
+export function portHasCornerClearance(rect, side, point) {
+  if (side === 'left' || side === 'right') {
+    const inset = Math.min(16, rect.height / 2);
+    return point[1] >= rect.y + inset && point[1] <= rect.y + rect.height - inset;
+  }
+  if (side === 'top' || side === 'bottom') {
+    const inset = Math.min(16, rect.width / 2);
+    return point[0] >= rect.x + inset && point[0] <= rect.x + rect.width - inset;
+  }
+  return false;
+}
+
+
+// Reuse the same bounded alignment for facing automatic ports; callers own
+// obstacle and occupied-port checks for their renderer. Spread slots stay fixed.
+export function alignAutomaticFacingPorts(conn, from, to, start, end, fromSide, toSide, ports, { accept } = {}) {
+  const hasExplicitGeometry = (
+    conn.via
+    || (conn.route && conn.route !== 'auto')
+    || conn.channelX !== undefined
+    || conn.channelY !== undefined
+    || conn.labelAt
+  );
+  const horizontallyFacing = (
+    (fromSide === 'right' && toSide === 'left')
+    || (fromSide === 'left' && toSide === 'right')
+  );
+  const verticallyFacing = (
+    (fromSide === 'bottom' && toSide === 'top')
+    || (fromSide === 'top' && toSide === 'bottom')
+  );
+  if (hasExplicitGeometry || (!horizontallyFacing && !verticallyFacing)) return { start, end };
+
+  const fromSpread = Boolean(ports?.from);
+  const toSpread = Boolean(ports?.to);
+  if (fromSpread && toSpread) return { start, end };
+  const hasExplicitSides = (
+    (conn.fromSide && conn.fromSide !== 'auto')
+    || (conn.toSide && conn.toSide !== 'auto')
+  );
+  if (!fromSpread && !toSpread && hasExplicitSides) return { start, end };
+
+  const alignmentDelta = horizontallyFacing
+    ? Math.abs(start[1] - end[1])
+    : Math.abs(start[0] - end[0]);
+  if (alignmentDelta >= 16) return { start, end };
+
+  // Keep the shared endpoint's distinct spread slot and move only the
+  // relationship's unshared endpoint onto that axis. With no spread endpoint,
+  // retain the existing least-movement choice between the two facing sides.
+  // If both endpoints are shared, preserve the outside bridge so no competing
+  // port is silently collapsed.
+  const alignEndToStart = horizontallyFacing
+    ? { start, end: [end[0], start[1]] }
+    : { start, end: [start[0], end[1]] };
+  const alignStartToEnd = horizontallyFacing
+    ? { start: [start[0], end[1]], end }
+    : { start: [end[0], start[1]], end };
+  const candidates = fromSpread
+    ? [alignEndToStart]
+    : toSpread
+      ? [alignStartToEnd]
+      : [alignEndToStart, alignStartToEnd];
+  for (const candidate of candidates) {
+    const points = [candidate.start, candidate.end];
+    if (portHasCornerClearance(from, fromSide, candidate.start)
+        && portHasCornerClearance(to, toSide, candidate.end)
+        && routeHonorsEndpointSides(points, fromSide, toSide)
+        && (typeof accept !== 'function' || accept(points))) {
+      return candidate;
+    }
+  }
+  return { start, end };
+}
+
+
 const PORT_OUTWARD_VECTOR = {
   left: [-1, 0],
   right: [1, 0],
@@ -1746,6 +1846,23 @@ export function roundedPath(points, radius) {
   }
 
   const commands = [`M ${points[0][0]} ${points[0][1]}`];
+  walkRoundedPath(points, radius, (end, control) => {
+    commands.push(control ? `Q ${control[0]} ${control[1]} ${end[0]} ${end[1]}` : `L ${end[0]} ${end[1]}`);
+  });
+  return commands.join(' ');
+}
+
+export function roundedPathSegments(points, radius) {
+  const segments = [];
+  let start = points[0];
+  walkRoundedPath(points, radius, (end, control, sourceSegment, nextSourceSegment) => {
+    segments.push({ start, end, control, sourceSegment, nextSourceSegment });
+    start = end;
+  });
+  return segments;
+}
+
+function walkRoundedPath(points, radius, append) {
   for (let i = 1; i < points.length - 1; i += 1) {
     const [px, py] = points[i - 1];
     const [cx, cy] = points[i];
@@ -1754,17 +1871,15 @@ export function roundedPath(points, radius) {
     const nextLen = Math.hypot(nx - cx, ny - cy);
     const r = Math.min(radius, prevLen / 2, nextLen / 2);
     if (r < 1) {
-      commands.push(`L ${cx} ${cy}`);
+      append(points[i], undefined, i - 1);
       continue;
     }
     const before = [cx - ((cx - px) / prevLen) * r, cy - ((cy - py) / prevLen) * r];
     const after = [cx + ((nx - cx) / nextLen) * r, cy + ((ny - cy) / nextLen) * r];
-    commands.push(`L ${before[0]} ${before[1]}`);
-    commands.push(`Q ${cx} ${cy} ${after[0]} ${after[1]}`);
+    append(before, undefined, i - 1);
+    append(after, points[i], i - 1, i);
   }
-  const [endX, endY] = points[points.length - 1];
-  commands.push(`L ${endX} ${endY}`);
-  return commands.join(' ');
+  if (points.length > 1) append(points.at(-1), undefined, points.length - 2);
 }
 
 // Shared by edges/flows/transitions: all carry the same optional

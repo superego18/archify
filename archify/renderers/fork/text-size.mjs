@@ -59,7 +59,6 @@ export function labelCheckAdvance(arch) {
 // Width a card's text may fit into. With a text size set, an icon slot's
 // footprint is left out, because the text is centred beside the slot.
 export function textFitWidth(arch, component, width) {
-  if (!hasTextSize(arch)) return width;
   if (typeof component?.iconImage !== 'string' && arch.iconSlot !== true) return width;
   // fittedNodeFontSize takes its horizontal padding back off this width.
   return Math.max(1, width - (ICON_SLOT.inset + ICON_SLOT.size + ICON_SLOT.gap + ICON_SLOT.end) + nodeTextFit.horizontalPadding);
@@ -116,4 +115,22 @@ export function edgeLabelBoxAt(arch, label, lx, ly) {
 
 function round(value) {
   return Math.round(value * 10) / 10;
+}
+
+// Runtime-only metadata: schemas and authored JSON retain their existing shape.
+const edgeSizes = new WeakMap();
+export function registerEdgeTextSizes(arch) {
+  if (!Number.isFinite(arch.meta?.textSize?.edgeLabel)) return;
+  for (const connection of arch.connections || []) edgeSizes.set(connection, arch);
+}
+export function forkConnectionLabelBox(connection, point) {
+  const arch = edgeSizes.get(connection);
+  return arch ? edgeLabelBoxAt(arch, connection.label, ...point) : null;
+}
+
+export function iconSlotTextBounds(arch, component) {
+  if (typeof component?.iconImage !== 'string' && arch.iconSlot !== true) return null;
+  const shift = (ICON_SLOT.inset + ICON_SLOT.size + ICON_SLOT.gap - ICON_SLOT.end) / 2;
+  return { left: ICON_SLOT.inset + ICON_SLOT.size + ICON_SLOT.gap - shift,
+    right: component.width - ICON_SLOT.end - shift };
 }

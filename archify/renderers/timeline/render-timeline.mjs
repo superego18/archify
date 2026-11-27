@@ -12,6 +12,17 @@ import {
 } from '../shared/cli.mjs';
 import { throwDiagnosticProblems } from '../shared/diagnostics.mjs';
 import { legendFootprint, measureLegend, resolveLegend, renderLegend as renderResolvedLegend } from '../shared/legend.mjs';
+import {
+  changeFrameAttrs,
+  changeLegendEntries,
+  changeNodeAttrs,
+  changeReviewFor,
+  frameChangeBadgePos,
+  frameTitleBox,
+  nodeChangeBadgePos,
+  renderChangeBadge,
+  renderChangeLegendSwatch,
+} from '../shared/change-marks.mjs';
 import { nodeTextFit } from '../shared/text-fit.mjs';
 import { translateMessage as i18nText } from '../shared/i18n.mjs';
 import { asArray } from '../shared/geometry.mjs';
@@ -149,7 +160,8 @@ const multiDay = (() => {
 })();
 function clockLabel(ms, { seconds = showSeconds, date = multiDay } = {}) {
   const w = wall(ms);
-  return `${date ? `${w.mo}-${w.d} ` : ''}${w.h}:${w.mi}${seconds ? `:${w.s}` : ''}`;
+  const fraction = new Date(ms).getUTCMilliseconds();
+  return `${date ? `${w.mo}-${w.d} ` : ''}${w.h}:${w.mi}${seconds ? `:${w.s}${fraction ? `.${String(fraction).padStart(3, '0')}` : ''}` : ''}`;
 }
 
 function durationLabel(ms) {
@@ -256,6 +268,24 @@ function xOf(time) {
 // on its own whole hours.
 const TICKS = [1000, 2000, 5000, 10_000, 15_000, 30_000, MINUTE, 2 * MINUTE, 5 * MINUTE, 10 * MINUTE, 15 * MINUTE, 30 * MINUTE,
   HOUR, 2 * HOUR, 3 * HOUR, 6 * HOUR, 12 * HOUR, DAY, 2 * DAY, 7 * DAY];
+
+function wallClockTicks(start, end, interval) {
+  // 日探测只收集时区偏移，不把一天当成固定长度的当地日历日。
+  // 即使时间段两端的偏移相同，也不能漏掉段内先进入、再退出的夏令时。
+  const offsets = new Set([zoneOffset(start), zoneOffset(end)]);
+  for (let probe = start + DAY; probe < end; probe += DAY) offsets.add(zoneOffset(probe));
+  const candidates = new Set();
+  for (const offset of offsets) {
+    const firstTick = Math.ceil((start + offset) / interval) * interval - offset;
+    for (let t = firstTick; t <= end; t += interval) {
+      // 同一个墙钟时刻可能对应两个真实瞬间，也可能不存在。按实际偏移回查，
+      // 保留回拨小时的两个刻度，并排除跳时或跳日期产生的虚构时刻。
+      if (offsets.size === 1 || zoneOffset(t) === offset) candidates.add(t);
+    }
+  }
+  return [...candidates].sort((left, right) => left - right);
+}
+
 const ticks = [];
 for (const segment of segments) {
   const length = segment.end - segment.start;
@@ -264,10 +294,8 @@ for (const segment of segments) {
     continue;
   }
   const interval = TICKS.find((candidate) => candidate * scale >= layout.minTickPx) ?? TICKS.at(-1);
-  const offset = zoneOffset(segment.start);
-  let t = Math.ceil((segment.start + offset) / interval) * interval - offset;
   const before = ticks.length;
-  for (; t <= segment.end; t += interval) ticks.push({ t, x: xOf(t), interval });
+  for (const t of wallClockTicks(segment.start, segment.end, interval)) ticks.push({ t, x: xOf(t), interval });
   // A segment too short for a regular tick still states where it starts.
   if (ticks.length === before) ticks.push({ t: segment.start, x: segment.x0, interval });
 }
@@ -317,6 +345,17 @@ const cards = events.map((event) => {
 // events stack instead of overprinting, and a burst spreads both ways rather
 // than growing one tall column. Ties go below the line. The dot always stays
 // on the line, at the event's exact instant.
+const laneFrames = asArray(tl.lanes).map((lane) => ({
+  id: lane.id,
+  change: lane.change,
+  emphasis: lane.emphasis,
+  members: events.filter((event) => laneOf(event) === lane.id).map((event) => event.id),
+}));
+const laneFrameById = new Map(laneFrames.map((frame) => [frame.id, frame]));
+const changeReview = changeReviewFor({ nodes: events, frames: laneFrames });
+const laneRowGap = changeReview.active ? 12 : layout.rowGap;
+const laneStemGap = changeReview.active ? 18 : layout.stemGap;
+
 const laneLayout = [];
 {
   let y = layout.top + layout.axisH;
@@ -336,12 +375,12 @@ const laneLayout = [];
       side.ends[card.row] = card.left + card.width;
       side.heights[card.row] = Math.max(side.heights[card.row] || 0, card.height);
     }
-    const extent = (side) => side.heights.reduce((sum, height) => sum + height + layout.rowGap, 0) - (side.heights.length ? layout.rowGap : 0);
+    const extent = (side) => side.heights.reduce((sum, height) => sum + height + laneRowGap, 0) - (side.heights.length ? laneRowGap : 0);
     const aboveExtent = extent(sides.above);
-    const lineY = y + layout.lanePad + (aboveExtent ? aboveExtent + layout.stemGap : 10);
+    const lineY = y + layout.lanePad + (aboveExtent ? aboveExtent + laneStemGap : 10);
     const offsets = (side) => {
       const out = [];
-      side.heights.reduce((offset, height, row) => { out[row] = offset; return offset + height + layout.rowGap; }, layout.stemGap);
+      side.heights.reduce((offset, height, row) => { out[row] = offset; return offset + height + laneRowGap; }, laneStemGap);
       return out;
     };
     const aboveOffset = offsets(sides.above);
@@ -362,10 +401,14 @@ const laneLayout = [];
 // ---- Legend ---------------------------------------------------------------------
 const KIND_TONE = { default: 'external', change: 'frontend', alert: 'security', action: 'messagebus', recovery: 'backend' };
 const kindOf = (event) => event.kind || 'default';
-const legendEntries = resolveLegend(undefined,
+const semanticLegendEntries = resolveLegend(tl.meta?.legend,
   Object.keys(KIND_TONE).map((kind) => ({ kind, label: i18nText(locale, `legend.timeline.${kind}`), interactive: false })),
   new Set(events.map(kindOf)))
   .filter((entry, _, all) => all.length > 1);
+const legendEntries = [
+  ...semanticLegendEntries,
+  ...changeLegendEntries(changeReview, tl.meta?.legend, locale),
+];
 
 const contentBottom = laneLayout.at(-1).y + laneLayout.at(-1).height;
 const width = Math.ceil(axisX1 + layout.margin);
@@ -437,11 +480,23 @@ function renderHeader() {
 }
 
 function renderLanes() {
-  return laneLayout.map((lane, index) => `        <g data-timeline-lane="${esc(lane.id)}">
-          <rect x="${layout.margin - 8}" y="${lane.y}" width="${axisX1 - layout.margin + 8}" height="${lane.height}" rx="10" class="tl-lane${index % 2 ? ' tl-lane-alt' : ''}"/>
+  return laneLayout.map((lane, index) => {
+    const frame = laneFrameById.get(lane.id);
+    const rect = { x: layout.margin - 8, y: lane.y, width: axisX1 - layout.margin + 8, height: lane.height };
+    const frameAttrs = frame ? ` data-graph-role="structural-frame"${changeFrameAttrs(changeReview, frame)}` : '';
+    const badgePos = lane.label
+      ? frameChangeBadgePos(frameTitleBox(layout.margin, lane.lineY + 4.5, 13, lane.label), {
+        maxRight: axisX0 - 2,
+        fallback: nodeChangeBadgePos(rect, { rx: 10 }),
+      })
+      : nodeChangeBadgePos(rect, { rx: 10 });
+    const badge = frame?.change ? `\n          ${renderChangeBadge(frame, badgePos)}` : '';
+    return `        <g data-timeline-lane="${esc(lane.id)}">
+          <rect x="${rect.x}" y="${rect.y}" width="${rect.width}" height="${rect.height}" rx="10" class="tl-lane${index % 2 ? ' tl-lane-alt' : ''}"${frameAttrs}/>
           <line x1="${axisX0 + 8}" y1="${lane.lineY}" x2="${axisX1 - 8}" y2="${lane.lineY}" class="tl-lane-line" stroke-width="1.5" stroke-linecap="round"/>
-          ${lane.label ? `<text x="${layout.margin}" y="${lane.lineY + 4.5}" class="t-primary" font-size="13" font-weight="700">${esc(lane.label)}</text>` : ''}
-        </g>`).join('\n');
+          ${lane.label ? `<text x="${layout.margin}" y="${lane.lineY + 4.5}"${frame?.change === 'removed' ? ' data-change="removed"' : ''} class="t-primary" font-size="13" font-weight="700">${esc(lane.label)}</text>` : ''}${badge}
+        </g>`;
+  }).join('\n');
 }
 
 function renderEvent(card, order) {
@@ -452,7 +507,7 @@ function renderEvent(card, order) {
   const passport = { kind: tone, sublabel: card.detail, context };
   const textX = card.left + card.padLeft;
   let y = card.top + 9 + 10;
-  const time = `<text x="${textX}" y="${y}" class="t-muted tl-time" font-size="${layout.timeFont}" font-weight="600">${esc(card.time)}</text>`;
+  const time = `<text x="${textX}" y="${y}" class="t-${tone} tl-time" font-size="${layout.timeFont}" font-weight="600">${esc(card.time)}</text>`;
   y += 2;
   const title = card.lines.map((line) => {
     y += layout.titleLine;
@@ -461,23 +516,26 @@ function renderEvent(card, order) {
   // A tone accent down the card's leading edge carries the event kind, so the
   // card body stays a quiet surface for the text.
   const accent = `<line x1="${card.left + 6}" y1="${card.top + 7}" x2="${card.left + 6}" y2="${card.top + card.height - 7}" class="tl-accent tl-accent-${tone}" stroke-width="3" stroke-linecap="round"/>`;
-  return `        <g ${focusNodeAttrs(card.id, card.title, passport, locale)} data-timeline-at="${esc(card.at)}" data-timeline-ms="${card.t}" data-timeline-x="${card.x}">
+  const badge = card.change
+    ? `\n          ${renderChangeBadge(card, nodeChangeBadgePos({ x: card.left, y: card.top, width: card.width, height: card.height }, { rx: 7, rightInset: sourceEvidence?.nodes?.[card.id]?.length ? 28 : 0 }))}`
+    : '';
+  return `        <g ${focusNodeAttrs(card.id, card.title, passport, locale)}${changeNodeAttrs(changeReview, card)} data-timeline-at="${esc(card.at)}" data-timeline-ms="${card.t}" data-timeline-x="${card.x}">
           ${focusNodeTitle(card.title, passport)}
           <rect x="${card.left}" y="${card.top}" width="${card.width}" height="${card.height}" rx="7" class="c-mask"/>
           <rect x="${card.left}" y="${card.top}" width="${card.width}" height="${card.height}" rx="7" class="c-${tone} tl-card"${animateAttr(tl.meta, 'node', order)} stroke-width="1"/>
           ${accent}
           ${time}
           <text data-node-label="" class="t-primary" font-size="${layout.titleFont}" font-weight="650">${title}</text>
-          <circle cx="${card.x}" cy="${card.lineY}" r="4.75" class="t-${tone}"/>
+          <circle cx="${card.x}" cy="${card.lineY}" r="4.75" class="t-${tone}"/>${badge}
         </g>`;
 }
 
 function legendSwatch(entry) {
-  return `<circle cx="${entry.x + 6}" cy="${entry.baseline - 4}" r="4.5" class="t-${KIND_TONE[entry.kind]} tl-dot" stroke-width="2"/>`;
+  return renderChangeLegendSwatch(entry) ?? `<circle cx="${entry.x + 6}" cy="${entry.baseline - 4}" r="4.5" class="t-${KIND_TONE[entry.kind]} tl-dot" stroke-width="2"/>`;
 }
 
 function renderSvg() {
-  return `      <svg viewBox="0 0 ${viewBox[0]} ${viewBox[1]}" ${svgRootAttrs(tl.meta)} data-timeline-ui="" data-reader-fit="intrinsic-height" data-reader-min-text="7.5">
+  return `      <svg viewBox="0 0 ${viewBox[0]} ${viewBox[1]}" ${svgRootAttrs(tl.meta)} data-motion-choreography="sweep" data-timeline-ui="" data-reader-fit="intrinsic-height" data-reader-min-text="7.5">
 ${svgAccessibleText(tl.meta, 'timeline')}
 ${renderDefinitions(breaks.length ? `
           <pattern id="tl-break-hatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><line x1="0" y1="0" x2="0" y2="6" class="tl-hatch" stroke-width="1"/></pattern>` : '')}
@@ -496,8 +554,18 @@ ${renderDefinitions(breaks.length ? `
           svg[data-timeline-ui] .tl-break-chip { fill: var(--mask); stroke: var(--lane-stroke); stroke-width: 1; }
           svg[data-timeline-ui] .tl-hatch { stroke: var(--lane-stroke); }
           svg[data-timeline-ui] .tl-break-zig { stroke: var(--text-dim); }
-${Object.values(KIND_TONE).map((tone) => `          svg[data-timeline-ui] .tl-accent-${tone} { stroke: var(--${tone}-stroke); }`).join('\n')}
-          svg[data-timeline-ui] .tl-tick, svg[data-timeline-ui] .tl-time { font-variant-numeric: tabular-nums; }
+${Object.values(KIND_TONE).map((tone) => `          svg[data-timeline-ui] .tl-accent-${tone} { stroke: var(--${tone}-stroke); }
+          svg[data-timeline-ui] .tl-stem-${tone} { stroke: color-mix(in srgb, var(--${tone}-stroke) 45%, var(--lane-stroke)); }
+          svg[data-timeline-ui] .tl-pin-${tone} { fill: var(--${tone}-fill); stroke: color-mix(in srgb, var(--${tone}-stroke) 35%, transparent); stroke-width: 1; }`).join('\n')}
+          svg[data-timeline-ui] .tl-tick, svg[data-timeline-ui] .tl-time { font-variant-numeric: tabular-nums; }${changeReview.active ? `
+          svg[data-timeline-ui] [data-node-id][data-change="added"] > .tl-card { stroke: var(--backend-stroke); stroke-opacity: 1; stroke-width: 1.75; }
+          svg[data-timeline-ui] [data-node-id][data-change="modified"] > .tl-card { stroke: var(--cloud-stroke); stroke-opacity: 1; stroke-width: 1.75; }
+          svg[data-timeline-ui] [data-node-id][data-change="removed"] > .tl-card { stroke: var(--security-stroke); stroke-opacity: 1; stroke-width: 1.6; stroke-dasharray: 0.1,3.4; stroke-linecap: round; }
+          svg[data-timeline-ui] [data-timeline-lane] > .tl-lane[data-change="added"] { opacity: 0.85; stroke: var(--backend-stroke); stroke-width: 1.25; }
+          svg[data-timeline-ui] [data-timeline-lane] > .tl-lane[data-change="modified"] { opacity: 0.85; stroke: var(--cloud-stroke); stroke-width: 1.25; }
+          svg[data-timeline-ui] [data-timeline-lane] > .tl-lane[data-change="removed"] { opacity: 0.62; stroke: var(--security-stroke); stroke-width: 1.4; stroke-dasharray: 0.1,3.4; stroke-linecap: round; }
+          svg[data-timeline-ui] [data-timeline-lane] > .tl-lane[data-change-context="subdued"]:not(.tl-lane-alt) { opacity: 0.36; }` : ''}
+          svg[data-timeline-ui] [data-node-id][data-emphasis] > .tl-card { stroke-opacity: 1; stroke-width: 2.4; }
         </style>
 
         <!-- Background Grid -->
@@ -513,11 +581,12 @@ ${renderAxis()}
 
         <!-- Stems sit behind every card, so a stacked card is never crossed by
              another event's connector -->
-${cards.map((card) => `        <line data-detail="context" data-timeline-stem="${esc(card.id)}" x1="${card.x}" y1="${card.lineY}" x2="${card.x}" y2="${card.side === 'above' ? card.top + card.height : card.top}" class="tl-stem" stroke-width="1"/>`).join('\n')}
+${cards.map((card) => `        <line data-detail="context" data-timeline-stem="${esc(card.id)}" x1="${card.x}" y1="${card.lineY}" x2="${card.x}" y2="${card.side === 'above' ? card.top + card.height : card.top}" class="tl-stem tl-stem-${KIND_TONE[kindOf(card)]}" stroke-width="1"/>`).join('\n')}
 
         <!-- One halo layer under every dot, so events seconds apart merge into
              one outlined capsule instead of cutting crescents into each other -->
 ${cards.map((card) => `        <circle data-detail="context" cx="${card.x}" cy="${card.lineY}" r="7.5" class="tl-halo"/>`).join('\n')}
+${cards.map((card) => `        <circle data-detail="context" cx="${card.x}" cy="${card.lineY}" r="6.5" class="tl-pin tl-pin-${KIND_TONE[kindOf(card)]}"/>`).join('\n')}
 
         <!-- Events in time order -->
 ${cards.map(renderEvent).join('\n')}
@@ -529,6 +598,7 @@ ${legendEntries.length ? renderResolvedLegend({ entries: legendEntries, locale, 
 
 function buildLayoutReport() {
   return {
+    ok: true,
     diagram_type: 'timeline',
     viewBox,
     timezone,
@@ -542,15 +612,17 @@ function buildLayoutReport() {
 }
 
 if (layoutJsonMode) {
-  console.log(JSON.stringify(buildLayoutReport(), null, 2));
-  process.exit(0);
+  // No process.exit() here: let the write drain first, since exit would
+  // discard the part of the report still buffered for a pipe.
+  process.stdout.write(`${JSON.stringify(buildLayoutReport(), null, 2)}\n`);
+} else {
+  writeDiagram({
+    outPath,
+    template,
+    diagramType: 'timeline',
+    meta: tl.meta,
+    svg: renderSvg(),
+    cards: tl.cards,
+    sourceEvidence,
+  });
 }
-writeDiagram({
-  outPath,
-  template,
-  diagramType: 'timeline',
-  meta: tl.meta,
-  svg: renderSvg(),
-  cards: tl.cards,
-  sourceEvidence,
-});

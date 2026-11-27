@@ -16,7 +16,7 @@ Browser checks measure both ends: each end needs a visible shaft behind its arro
 |---|---|---|
 | `note` | string | Role or responsibility text shown under the detail line of the Semantic Passport when the node is focused. Not drawn on the canvas, so it can be longer than `sublabel`; line breaks are kept. |
 
-A diagram that uses `note` carries one small fork script after the SVG; diagrams without notes are unchanged.
+A diagram that uses `note` carries one small fork script after the SVG; diagrams without notes are unchanged. Upstream `explanation` remains supported. If both trimmed texts match, the explanation is shown once; otherwise the passport retains both, with the fork text labeled Note.
 
 ## Architecture boundaries
 
@@ -94,12 +94,12 @@ Rules:
 
 | Field | Default | Effect |
 |---|---|---|
-| `label` | 11 (shrinks to 8) | Card name. Shrinks to fit the card, never below 8 (or the chosen size if smaller). The static name-overflow check measures at the smaller of this size and 11. |
-| `sublabel` | 9 (shrinks to 6) | Card description. Shrinks to fit, like the name. |
-| `edgeLabel` | 8 | Connection label. Its mask is `units × 0.6 × size + 10` wide and `size + 6` tall, growing upward so its bottom stays 4px under the baseline. |
+| `label` | Upstream fit: 11, up to 14 when room permits | Card name. Shrinks to fit the card, never below 8 (or the chosen size if smaller). The static name-overflow check measures at the smaller of this size and 11. |
+| `sublabel` | Upstream fit: 9, up to 10.5 when room permits | Card description. Shrinks to fit, like the name. |
+| `edgeLabel` | Upstream fit: 8–10 | Connection label. Its mask is `units × 0.6 × size + 10` wide and `size + 6` tall, growing upward so its bottom stays 4px under the baseline. |
 | `boundaryLabel` | 9 | Boundary title. The title rail, its mask and the frame use this size, with the gap to the cards and stacked titles below widened by the extra descent. |
 
-With a `label` or `sublabel` size, the two text rows are spaced for their sizes and centred in the card. With any size set, cards with an icon slot (`iconImage` or `iconSlot`) fit their text to the space beside the slot, so long text on a narrow card shrinks below the chosen size; widen the card to keep it (needed width ≈ `text units × 0.6 × size + 50` with a slot, `+ 8` without, where a CJK character counts as 2 units). Masks, overlap checks, automatic label placement, variant combinations and browser checks all use the same sizes. Diagrams without `textSize` render unchanged.
+With a `label` or `sublabel` size, the two text rows are spaced for their sizes and centred in the card. With any size set, cards with an icon slot (`iconImage` or `iconSlot`) fit their text to the space beside the slot, so long text on a narrow card shrinks below the chosen size; widen the card to keep it (needed width ≈ `text units × 0.6 × size + 50` with a slot, `+ 8` without, where a CJK character counts as 2 units). Masks, overlap checks, automatic label placement, variant combinations and browser checks all use the same sizes. Omitted size fields retain the current upstream fitting behavior, including drilldown and change-badge clearance. Diagrams without fork fields render like the pinned upstream version.
 
 ## Viewer shortcuts
 

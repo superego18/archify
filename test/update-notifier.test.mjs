@@ -565,13 +565,13 @@ test('a newer immutable candidate is repeated from cache on every check', async 
   assert.equal(first.source, 'network');
   assert.equal(first.noticeRequired, true);
   assert.equal(Object.hasOwn(first, 'updateCommand'), false);
-  assert.equal(first.summary, 'Archify 2.16.0 is available; see the official release notes for details.');
+  assert.equal(first.summary, remoteRelease().summary);
   const persisted = JSON.parse(fs.readFileSync(statePath(testFixture), 'utf8'));
   assert.deepEqual(Object.keys(persisted).sort(), [
     'candidate', 'check', 'installedVersion', 'preferences', 'schemaVersion', 'skillId',
   ]);
   assert.deepEqual(Object.keys(persisted.candidate).sort(), [
-    'checkedAt', 'releaseNotes', 'severity', 'targetDigest', 'version',
+    'checkedAt', 'releaseNotes', 'severity', 'summary', 'targetDigest', 'version',
   ]);
 
   for (let index = 0; index < 2; index += 1) {
@@ -579,6 +579,7 @@ test('a newer immutable candidate is repeated from cache on every check', async 
     assert.equal(repeated.eventKey, first.eventKey);
     assert.equal(repeated.source, 'cache');
     assert.equal(repeated.checkedAt, first.checkedAt);
+    assert.equal(repeated.summary, first.summary);
     assert.equal(repeated.noticeRequired, true);
   }
   assert.equal(requests, 1, 'fresh cached candidates must not make another request');
@@ -1743,7 +1744,8 @@ test('concurrent checks use one writer and leave a valid cache', async (t) => {
     return new Promise((resolve) => { releaseFetch = resolve; });
   };
 
-  const firstCheck = checkForUpdate(options(testFixture, fetchImpl));
+  // The test holds this mocked fetch open until the overlapping check finishes.
+  const firstCheck = checkForUpdate(options(testFixture, fetchImpl, { timeoutMs: 2_000 }));
   await started;
   const overlapping = await checkForUpdate(options(testFixture, fetchImpl));
   assert.deepEqual(overlapping, { status: 'silent', reason: 'check-in-progress' });
@@ -2188,7 +2190,7 @@ test('preference retry budget uses a monotonic clock', async (t) => {
     async () => response(remoteRelease()),
   ));
   writePendingOperation(testFixture, { generation: 2n });
-  const ticks = [100, 1_301];
+  const ticks = [100, 7_101];
   const started = Date.now();
 
   assert.deepEqual(await setUpdatePreference({
@@ -2196,7 +2198,7 @@ test('preference retry budget uses a monotonic clock', async (t) => {
     cacheDirectory: testFixture.cacheDirectory,
     eventKey: offered.eventKey,
     mode: 'snooze',
-    monotonicNow: () => ticks.shift() ?? 1_301,
+    monotonicNow: () => ticks.shift() ?? 7_101,
   }), { status: 'silent', reason: 'check-in-progress' });
   assert.ok(Date.now() - started < 200, 'an exhausted monotonic budget should not sleep on wall time');
 });
@@ -3156,4 +3158,20 @@ test('an offline delivery still offers the last validated candidate when backoff
   } finally {
     fsPromises.rename = originalRename;
   }
+});
+
+test('legacy cached candidates keep the version notice without inventing a summary', async (t) => {
+  const testFixture = fixture();
+  t.after(() => fs.rmSync(testFixture.root, { recursive: true, force: true }));
+  await checkForUpdate(options(testFixture, async () => response(remoteRelease())));
+  const state = JSON.parse(fs.readFileSync(statePath(testFixture), 'utf8'));
+  delete state.candidate.summary;
+  fs.writeFileSync(statePath(testFixture), JSON.stringify(state));
+  const result = await checkForUpdate(options(testFixture, async () => {
+    assert.fail('a valid legacy cache must not require a summary fetch');
+  }));
+  assert.equal(result.status, 'update_available');
+  assert.equal(result.source, 'cache');
+  assert.equal(result.summary, null);
+  assert.equal(result.releaseNotes, remoteRelease().releaseNotes);
 });

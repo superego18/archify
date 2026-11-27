@@ -45,7 +45,7 @@ test('textSize draws every text kind at its chosen size', (t) => {
   const svg = html();
   assert.match(svg, /<text data-node-label=""[^>]*font-size="14"[^>]*>Web</);
   assert.match(svg, /<text data-detail="context"[^>]*font-size="11"[^>]*>browser app</);
-  assert.match(svg, /class="[^"]*" font-size="11" text-anchor="middle">HTTPS</);
+  assert.match(svg, /class="[^"]*" font-size="11"[^>]*text-anchor="middle">HTTPS</);
   assert.match(svg, /<text data-boundary-label=""[^>]*font-size="12"[^>]*>Cloud</);
 });
 
@@ -87,13 +87,13 @@ test('a smaller name size tightens the static overflow check to that size', (t) 
   assert.notEqual(run(t, plain).result.status, 0);
 });
 
-test('diagrams without textSize render the same bytes as before the extension', (t) => {
+test('diagrams without textSize retain the current upstream text fitting', (t) => {
   const { result, html } = run(t, diagram());
   assert.equal(result.status, 0, result.stdout + result.stderr);
   const svg = html();
-  assert.match(svg, /font-size="8" text-anchor="middle">HTTPS</);
-  assert.match(svg, /<text data-node-label=""[^>]*y="148"[^>]*font-size="11"/);
-  assert.match(svg, /<text data-detail="context"[^>]*y="164"[^>]*font-size="9"/);
+  assert.match(svg, /font-size="10"[^>]*text-anchor="middle">HTTPS</);
+  assert.match(svg, /<text data-node-label=""[^>]*y="148"[^>]*font-size="14"/);
+  assert.match(svg, /<text data-detail="context"[^>]*y="164"[^>]*font-size="10.5"/);
   assert.doesNotMatch(svg, /baselineOffset/);
 });
 
@@ -131,4 +131,17 @@ test('variant diagrams without textSize keep the default mask offset', (t) => {
   const { result, html } = run(t, input);
   assert.equal(result.status, 0, result.stdout + result.stderr);
   assert.match(html(), /geometry\[2\]\[1\] - 10\)/);
+});
+
+test('custom text sizes preserve upstream drilldowns and change badges beside icon slots', (t) => {
+  const input = diagram({ textSize: TARGET, extra: { iconSlot: true } });
+  input.components[0] = { ...input.components[0], href: 'detail.html', change: 'added', size: [200, 80] };
+  const { result, html } = run(t, input);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  const page = html();
+  assert.match(page, /data-archify-drilldown="1" href="detail\.html"/);
+  assert.match(page, /data-change-badge="added"/);
+  assert.match(page, /data-node-drilldowns=/);
+  assert.match(page, /<text data-node-label=""[^>]*font-size="14"[^>]*>Web</);
+  assert.match(page, /data-icon-slot=""/);
 });

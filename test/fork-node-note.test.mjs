@@ -1,3 +1,4 @@
+import { nodeNoteAttr } from '../archify/renderers/fork/node-note.mjs';
 // Fork extension test (dev_chanju): node notes in the Semantic Passport.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -49,4 +50,9 @@ test('note must be a string', (t) => {
   const { result } = render(t, 42);
   assert.notEqual(result.status, 0);
   assert.match(result.stdout + result.stderr, /note/);
+});
+
+test('note and upstream explanation coexist without duplicate prose', () => {
+  assert.equal(nodeNoteAttr({ note: 'same', explanation: ' same ' }), '');
+  assert.match(nodeNoteAttr({ note: 'Personal detail', explanation: 'Upstream detail' }), /Personal detail/);
 });

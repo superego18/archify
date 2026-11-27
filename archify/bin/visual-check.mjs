@@ -1,11 +1,15 @@
+import { softwareNoticesHtml } from '../renderers/shared/software-notices.mjs';
 import { spawn } from 'node:child_process';
 import { graphicQualityExpression, graphicQualityReceipt } from '../renderers/shared/graphic-quality.mjs';
+import { isExplainerHtml } from '../explainer/check.mjs';
+import { EXPLAINER_VIEWPORTS, inspectExplainerBrowser, explainerObservation, explainerObservationDiagnostics } from '../explainer/browser-check.mjs';
 import { createOwnedTempDirectory } from '../renderers/shared/owned-temp-directory.mjs';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { REMOVE_UPDATE_NOTICE_SCRIPT } from './update-notice.mjs';
 import {
   DESKTOP_READABILITY_VIEWPORT,
   MIN_PROJECTED_NODE_TEXT_PX,
@@ -188,7 +192,7 @@ function targetSidecarNamespace(directory, component) {
   throw error;
 }
 
-function evidenceSidecarPaths(artifactPath, { outDir, command = 'visual-check', capture = true } = {}) {
+function evidenceSidecarPaths(artifactPath, { outDir, command = 'visual-check', capture = true, captureViewports = CAPTURE_VIEWPORTS } = {}) {
   let artifact = path.resolve(artifactPath);
   try {
     // Existing aliases, including Windows 8.3 spellings, must share the
@@ -219,7 +223,7 @@ function evidenceSidecarPaths(artifactPath, { outDir, command = 'visual-check', 
     } : namespaceStem.options,
   );
   const base = path.join(directory, `${stem}.${command}`);
-  const screenshots = (capture ? CAPTURE_VIEWPORTS : []).flatMap(({ width, height }) => THEMES.map((theme) => ({
+  const screenshots = (capture ? captureViewports : []).flatMap(({ width, height }) => THEMES.map((theme) => ({
     width,
     height,
     theme,
@@ -1293,7 +1297,11 @@ function executable(file, platform = process.platform) {
 }
 
 function findOnPath(command, env, platform, resolveExecutable) {
-  const pathApi = platform === 'win32' ? path.win32 : path;
+  // Use the target platform's path grammar, not the host's: these candidates
+  // are checked through an injected platform (see the findChrome tests), and
+  // the host `path` object on Windows would join POSIX directories with
+  // backslashes and split PATH on ';'.
+  const pathApi = platform === 'win32' ? path.win32 : path.posix;
   const directories = String(env.PATH || '').split(pathApi.delimiter).filter(Boolean);
   const extensions = platform === 'win32'
     ? String(env.PATHEXT || '.EXE;.CMD;.BAT;.COM').split(';').filter(Boolean)
@@ -1313,6 +1321,11 @@ export function findChrome({
   platform = process.platform,
   resolveExecutable = executable,
 } = {}) {
+  // Windows environment names are case-insensitive, including when callers
+  // provide a plain object instead of the special process.env object.
+  if (platform === 'win32') {
+    env = Object.fromEntries(Object.entries(env).map(([name, value]) => [name.toUpperCase(), value]));
+  }
   if (Object.prototype.hasOwnProperty.call(env, 'ARCHIFY_CHROME')) {
     return resolveExecutable(env.ARCHIFY_CHROME, platform);
   }
@@ -1345,6 +1358,28 @@ export function findChrome({
     const resolved = findOnPath(command, env, platform, resolveExecutable);
     if (resolved) return resolved;
   }
+  // Preserve every Chrome/Chromium candidate's priority, including portable
+  // PATH installations, before falling back to Windows' bundled browser.
+  if (platform === 'win32') {
+    for (const root of [env['PROGRAMFILES(X86)'], env.PROGRAMFILES, env.LOCALAPPDATA].filter(Boolean)) {
+      const candidate = path.win32.join(root, 'Microsoft', 'Edge', 'Application', 'msedge.exe');
+      const resolved = resolveExecutable(candidate, platform);
+      if (resolved) return resolved;
+    }
+    return findOnPath('msedge', env, platform, resolveExecutable);
+  }
+  // macOS and Linux: probe Edge behind every Chrome/Chromium candidate, the
+  // same way Windows does. #920 asked for `microsoft-edge`,
+  // `microsoft-edge-stable`, and the macOS application bundle.
+  if (platform === 'darwin') {
+    const edgeApp = '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge';
+    const resolved = resolveExecutable(edgeApp, platform);
+    if (resolved) return resolved;
+  }
+  for (const command of ['microsoft-edge', 'microsoft-edge-stable']) {
+    const resolved = findOnPath(command, env, platform, resolveExecutable);
+    if (resolved) return resolved;
+  }
   return null;
 }
 
@@ -1360,6 +1395,7 @@ class PipeCdp {
     this.writtenBytes = 0;
     this.pending = new Map();
     this.waiters = [];
+    this.subscribers = new Set();
     this.writePipe = child.stdio[3];
     this.readPipe = child.stdio[4];
     this.readPipe.setEncoding('utf8');
@@ -1416,6 +1452,7 @@ class PipeCdp {
         else pending.resolve(message.result || {});
         continue;
       }
+      for (const subscriber of this.subscribers) subscriber(message);
       for (const waiter of [...this.waiters]) {
         if (waiter.method !== message.method) continue;
         if (waiter.sessionId && waiter.sessionId !== message.sessionId) continue;
@@ -1424,6 +1461,11 @@ class PipeCdp {
         waiter.resolve(message.params || {});
       }
     }
+  }
+
+  subscribe(callback) {
+    this.subscribers.add(callback);
+    return () => this.subscribers.delete(callback);
   }
 
   send(method, params = {}, sessionId = undefined, timeoutMs = 15000) {
@@ -1523,9 +1565,20 @@ async function evaluate(cdp, sessionId, expression, awaitPromise = false) {
   return response.result?.value;
 }
 
+function browserEnvironment(env, platform) {
+  if (platform !== 'win32') return env;
+  // Agent-launched Git Bash can inherit this app-health shim. Edge then
+  // relaunches and loses the DevTools pipes (#790). Change the browser's copy
+  // only, and leave unknown/combined layers (including privilege settings) alone.
+  return Object.fromEntries(Object.entries(env).filter(([name, value]) =>
+    !(name.toUpperCase() === '__COMPAT_LAYER'
+      && /^\s*DetectorsAppHealth\s*$/i.test(String(value)))));
+}
+
 export class ChromeVisualBrowser {
   #profile;
   constructor(chromePath, {
+    platform = process.platform,
     env = process.env,
     getuid = typeof process.getuid === 'function' ? () => process.getuid() : null,
     spawnImpl = spawn,
@@ -1537,7 +1590,10 @@ export class ChromeVisualBrowser {
     this.shutdownTimeoutMs = shutdownTimeoutMs;
     this.stderr = '';
     const args = chromeVisualBrowserArgs(this.profileRoot, { env, getuid });
-    this.child = spawnImpl(chromePath, args, { stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'] });
+    this.child = spawnImpl(chromePath, args, {
+      stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'],
+      env: browserEnvironment(env, platform),
+    });
     this.child.stderr.setEncoding('utf8');
     this.child.stderr.on('data', (chunk) => {
       this.stderr = `${this.stderr}${chunk}`.slice(-8000);
@@ -1554,6 +1610,11 @@ export class ChromeVisualBrowser {
         return [
           `Chrome process: ${exit}.`,
           stderr ? `Chrome stderr:\n${stderr}` : '',
+          platform === 'win32' && this.cdp?.receivedBytes === 0
+            ? 'Windows browser startup may have relaunched before connecting to the DevTools pipe. '
+              + 'Retry from a non-elevated PowerShell opened normally, outside an elevated or compatibility-mode parent. '
+              + 'Archify does not disable browser de-elevation or the sandbox to preserve pipe handles.'
+            : '',
         ].filter(Boolean).join('\n');
       },
     });
@@ -1568,11 +1629,16 @@ export class ChromeVisualBrowser {
     const targets = await this.cdp.send(
       'Target.getTargets', {}, undefined, this.startupTimeoutMs,
     );
+    // Deny downloads across this browser, including pages created by resetPage.
+    // If the browser rejects the policy, stop before loading an artifact whose
+    // exports could leave partial files in the user's Downloads folder (#1371).
+    await this.cdp.send('Browser.setDownloadBehavior', { behavior: 'deny' });
     let target = targets.targetInfos?.find((item) => item.type === 'page');
     if (!target) {
       const created = await this.cdp.send('Target.createTarget', { url: 'about:blank' });
       target = { targetId: created.targetId };
     }
+    this.targetId = target.targetId;
     const attached = await this.cdp.send('Target.attachToTarget', {
       targetId: target.targetId,
       flatten: true,
@@ -1580,6 +1646,20 @@ export class ChromeVisualBrowser {
     await this.cdp.send('Page.enable', {}, attached.sessionId);
     await this.cdp.send('Runtime.enable', {}, attached.sessionId);
     return attached.sessionId;
+  }
+
+  async resetPage() {
+    await this.sessionPromise;
+    const previousTarget = this.targetId;
+    const created = await this.cdp.send('Target.createTarget', { url: 'about:blank' });
+    const attached = await this.cdp.send('Target.attachToTarget', { targetId: created.targetId, flatten: true });
+    await this.cdp.send('Page.enable', {}, attached.sessionId);
+    await this.cdp.send('Runtime.enable', {}, attached.sessionId);
+    this.targetId = created.targetId;
+    this.sessionPromise = Promise.resolve(attached.sessionId);
+    if (previousTarget) await this.cdp.send('Target.closeTarget', { targetId: previousTarget });
+    await this.cdp.send('Target.activateTarget', { targetId: this.targetId });
+    await this.cdp.send('Page.bringToFront', {}, attached.sessionId);
   }
 
   async inspect({ artifactPath, width, height, theme, screenshotPath, writeScreenshot, measureGraphics = false }) {
@@ -1602,6 +1682,7 @@ export class ChromeVisualBrowser {
     if (navigation.errorText) throw new Error(`Chrome navigation failed: ${navigation.errorText}`);
     await loaded;
     await evaluate(this.cdp, sessionId, `(function () {
+      ${REMOVE_UPDATE_NOTICE_SCRIPT}
       document.documentElement.setAttribute('data-motion', 'still');
       var panel = document.querySelector('.diagram-container');
       if (panel) panel.setAttribute('data-detail-level', 'read');
@@ -1768,8 +1849,9 @@ export class ChromeVisualBrowser {
         scrollWidth: Math.ceil(document.documentElement.scrollWidth),
         // Bottom notes and index are reading material below the fold; the
         // Reader excludes them from the one-screen fit, and so does this check.
+        // The feedback footer always sits last, below the fold, for the same reason.
         scrollHeight: Math.max(window.innerHeight, Math.ceil(document.documentElement.scrollHeight - (
-          notesBelowFold ? outerHeight(reader.querySelector('.reader-rail')) : 0))),
+          notesBelowFold ? outerHeight(reader.querySelector('.reader-rail')) : 0) - outerHeight(document.querySelector('.page-feedback')))),
         resolvedTheme: document.documentElement.getAttribute('data-theme') || '',
         readerLayout: document.documentElement.getAttribute('data-reader-layout') || null,
         readerOverflow: document.documentElement.getAttribute('data-reader-overflow') || null,
@@ -1967,7 +2049,7 @@ function contactSheetHtml({ artifactPath, receipt, screenshots }) {
   return `<!doctype html>
 <html lang="en">
 <head>
-<meta charset="utf-8">
+<meta charset="utf-8">${softwareNoticesHtml}
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Archify automated browser evidence · ${htmlEscape(path.basename(artifactPath))}</title>
 <style>
@@ -2313,9 +2395,23 @@ function publishReceiptOnly(artifactPath, outputs, receipt, ownership) {
 function persistBrowserEvidenceFailure(
   artifactPath,
   failure,
-  { outDir, compareSidecarParents = sameParent, ownership, command = 'visual-check', capture = true } = {},
+  { outDir, compareSidecarParents = sameParent, ownership, command = 'visual-check', capture = true, captureViewports = CAPTURE_VIEWPORTS } = {},
 ) {
-  const outputs = evidenceSidecarPaths(artifactPath, { outDir, command, capture });
+  let outputs;
+  try {
+    outputs = evidenceSidecarPaths(artifactPath, { outDir, command, capture, captureViewports });
+  } catch (error) {
+    if (error?.code !== 'ARCHIFY_SIDECAR_NAMESPACE_INDETERMINATE') throw error;
+    const failed = evidenceWriteFailure(artifactPath, error.message, [{
+      directory: path.resolve(outDir || path.dirname(artifactPath)),
+      namespaceReason: error.sidecarNamespaceReason,
+    }]);
+    return {
+      ...failure, ok: false, status: 'fail', error: failed.error,
+      sidecars: { files: [] },
+      diagnostics: [...(failure.diagnostics || []), failed.diagnostic],
+    };
+  }
   const directory = resolveSidecarDirectory(artifactPath, outputs, compareSidecarParents);
   const capturedArtifact = readRegularFileContents(artifactPath, {
     subject: 'failure-artifact',
@@ -2392,8 +2488,12 @@ async function runBrowserEvidence({
     throw regularFileCaptureError('The visual-check artifact', capturedArtifact);
   }
   const artifactBytes = capturedArtifact.content.buffer;
+  const explainer = isExplainerHtml(artifactBytes.toString('utf8'));
+  const inspectionViewports = explainer ? EXPLAINER_VIEWPORTS : VISUAL_CHECK_VIEWPORTS;
+  const captureViewports = explainer ? EXPLAINER_VIEWPORTS : CAPTURE_VIEWPORTS;
+  const observe = explainer ? explainerObservation : observation;
   try {
-  const outputs = evidenceSidecarPaths(artifact, { outDir, command, capture });
+  const outputs = evidenceSidecarPaths(artifact, { outDir, command, capture, captureViewports });
   const directory = resolveSidecarDirectory(artifact, outputs, compareSidecarParents);
   const receipt = baseReceipt({
     artifactPath: artifact,
@@ -2402,6 +2502,11 @@ async function runBrowserEvidence({
     chrome: { status: 'not-checked', executable: null },
     deliveryProvenance, command, capture,
   });
+  if (explainer) {
+    receipt.family = 'explainer';
+    receipt.viewportPolicy = 'explainer-desktop-v1';
+    receipt.containment.policy = 'horizontal-containment-readable-document-scroll';
+  }
   if (!directory.ok) {
     receipt.error = directory.error;
     receipt.diagnostics = [directory.diagnostic];
@@ -2442,7 +2547,7 @@ async function runBrowserEvidence({
         evidence: { reason: error.message },
         supportedFixes: ['retry after resolving the reported staging filesystem error'],
       })],
-    }, { outDir, compareSidecarParents, ownership, command, capture }) };
+    }, { outDir, compareSidecarParents, ownership, command, capture, captureViewports }) };
   }
   const verifyInspectionArtifact = () => {
     const entry = ownership.stagedEntries.get(artifact);
@@ -2458,7 +2563,7 @@ async function runBrowserEvidence({
       artifact: { path: artifact, sha256: sha256(artifactBytes), bytes: artifactBytes.byteLength },
       provenance: error.deliveryProvenance?.status, error: error.message,
       diagnostics: error.archifyDiagnostics || [],
-    }, { outDir, compareSidecarParents, ownership, command, capture }) };
+    }, { outDir, compareSidecarParents, ownership, command, capture, captureViewports }) };
   }
 
   const resolvedChrome = chromePath || resolveChrome();
@@ -2474,14 +2579,14 @@ async function runBrowserEvidence({
     receipt.themeStates.status = 'skipped';
     receipt.graphics.status = 'skipped';
     if (capture) receipt.captures.status = 'skipped';
-    receipt.error = 'Chrome or Chromium is unavailable. Set ARCHIFY_CHROME to its executable path.';
+    receipt.error = 'No supported browser found. Install Chrome/Chromium (or Microsoft Edge), or set ARCHIFY_CHROME to its executable path.';
     receipt.diagnostics = [failureDiagnostic({
       code: 'viewer/chrome-unavailable',
       severity: 'warning',
       message: receipt.error,
       subject: { artifact },
       evidence: { executable: null },
-      supportedFixes: [`set ARCHIFY_CHROME to a Chrome or Chromium executable and rerun ${command}`],
+      supportedFixes: [`set ARCHIFY_CHROME to a Chrome/Chromium executable (or Microsoft Edge) and rerun ${command}`],
     })];
     const publication = publishReceiptOnly(artifact, outputs, receipt, ownership);
     if (publication.ok) publishedBrowserEvidenceReceipts.add(receipt);
@@ -2506,14 +2611,15 @@ async function runBrowserEvidence({
 
     let measuredGraphics = null;
     try {
-      for (const viewport of VISUAL_CHECK_VIEWPORTS) {
+      const inspect = (options) => explainer ? inspectExplainerBrowser(browser, options) : browser.inspect(options);
+      for (const viewport of inspectionViewports) {
         const key = screenshotKey(viewport.width, viewport.height, 'light');
         const screenshot = screenshotsByKey.get(key);
-        const metrics = await browser.inspect({
+        const metrics = await inspect({
           artifactPath: inspectionArtifact,
           ...viewport,
           theme: 'light',
-          measureGraphics: viewport === VISUAL_CHECK_VIEWPORTS[0],
+          measureGraphics: !explainer && viewport === inspectionViewports[0],
           ...(screenshot ? {
             screenshotPath: screenshot.stagedPath,
             writeScreenshot: (bytes) => writeStagedEvidence(ownership, screenshot.path, bytes),
@@ -2530,13 +2636,13 @@ async function runBrowserEvidence({
             }
           }
         }
-        if (viewport === VISUAL_CHECK_VIEWPORTS[0]) measuredGraphics = metrics.graphics ?? null;
-        observations.set(key, observation({ ...viewport, theme: 'light', metrics }));
+        if (!explainer && viewport === inspectionViewports[0]) measuredGraphics = metrics.graphics ?? null;
+        observations.set(key, observe({ ...viewport, theme: 'light', metrics }));
       }
-      for (const viewport of CAPTURE_VIEWPORTS) {
+      for (const viewport of captureViewports) {
         const key = screenshotKey(viewport.width, viewport.height, 'dark');
         const screenshot = screenshotsByKey.get(key);
-        const metrics = await browser.inspect({
+        const metrics = await inspect({
           artifactPath: inspectionArtifact,
           ...viewport,
           theme: 'dark',
@@ -2554,7 +2660,7 @@ async function runBrowserEvidence({
             throw new Error('The staged visual-check screenshot changed after capture.');
           }
         }
-        observations.set(key, observation({ ...viewport, theme: 'dark', metrics }));
+        observations.set(key, observe({ ...viewport, theme: 'dark', metrics }));
       }
 
     } finally {
@@ -2571,7 +2677,7 @@ async function runBrowserEvidence({
       throw regularFileCaptureError(`The delivered artifact changed while ${command} was running`, artifactVerification);
     }
 
-    receipt.containment.viewports = VISUAL_CHECK_VIEWPORTS.map(({ width, height }) => (
+    receipt.containment.viewports = inspectionViewports.map(({ width, height }) => (
       observations.get(screenshotKey(width, height, 'light'))
     ));
     receipt.readability.viewports = receipt.containment.viewports.map((entry) => ({ ...entry }));
@@ -2592,7 +2698,7 @@ async function runBrowserEvidence({
     const containmentPass = allObservations.every((entry) => entry.ok);
     const readabilityPass = receipt.readability.viewports.every((entry) => entry.readabilityOk);
     const viewerChromePass = allObservations.every((entry) => entry.viewerChromeOk);
-    receipt.diagnostics = observationDiagnostics({
+    receipt.diagnostics = (explainer ? explainerObservationDiagnostics : observationDiagnostics)({
       artifact,
       allObservations,
       readabilityObservations: receipt.readability.viewports, command,
@@ -2614,8 +2720,18 @@ async function runBrowserEvidence({
       receipt.captures.status = 'pass';
       receipt.captures.contactSheet = path.basename(outputs.contactSheet);
     }
-    receipt.status = containmentPass && themeStatePass && readabilityPass && viewerChromePass && graphicsPass ? 'pass' : 'fail';
-    receipt.ok = containmentPass && themeStatePass && readabilityPass && viewerChromePass && graphicsPass;
+    if (explainer) {
+      receipt.containment.viewports = allObservations.map(entry => ({ ...entry }));
+      receipt.readability.viewports = allObservations.map(entry => ({ ...entry }));
+      receipt.viewerChrome.viewports = allObservations.map(entry => ({ ...entry }));
+      receipt.commonQa = { status: allObservations.every(e => e.consoleErrors.length === 0 && e.duplicateIds.length === 0 && e.keyboardIssues.length === 0 && e.keyboardTraversal?.ok) ? 'pass' : 'fail', observations: allObservations.map(e => ({width:e.width,theme:e.theme,ok:e.consoleErrors.length===0&&e.duplicateIds.length===0&&e.keyboardIssues.length===0&&e.keyboardTraversal?.ok===true})) };
+      receipt.interactions = { status: allObservations.every(e => e.interactionFailures.length === 0) ? 'pass' : 'fail', observations: allObservations.map(e => ({width:e.width,theme:e.theme,ok:e.interactionFailures.length===0,failures:e.interactionFailures})) };
+      receipt.references = { status: allObservations.every(e => e.references.length === 0) ? 'pass' : 'fail', observations: allObservations.map(e => ({width:e.width,theme:e.theme,ok:e.references.length===0,failures:e.references})) };
+      receipt.noJavaScript = { status: allObservations.every(e => e.noJavaScript.every(n => n.ok)) ? 'pass' : 'fail', observations: allObservations.map(e => ({width:e.width,theme:e.theme,ok:e.noJavaScript.every(n=>n.ok),states:e.noJavaScript})) };
+      receipt.print = { status: allObservations.every(e => e.print.ok) ? 'pass' : 'fail', observations: allObservations.map(e => ({width:e.width,...e.print})) };
+    }
+    receipt.ok = containmentPass && themeStatePass && readabilityPass && viewerChromePass && graphicsPass && (!explainer || receipt.diagnostics.length === 0);
+    receipt.status = receipt.ok ? 'pass' : 'fail';
     if (capture) writeStagedEvidence(ownership, outputs.contactSheet, contactSheetHtml({
       artifactPath: artifact,
       receipt,
@@ -2679,7 +2795,7 @@ async function runBrowserEvidence({
       receipt: persistBrowserEvidenceFailure(artifact, receipt, {
         outDir,
         compareSidecarParents,
-        ownership, command, capture,
+        ownership, command, capture, captureViewports,
       }),
     };
   }

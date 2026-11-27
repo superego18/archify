@@ -46,8 +46,14 @@ function summary(report, type = 'workflow', ok = true) {
     stages: { check: { status: ok ? 'pass' : 'fail', receipt: report } } });
 }
 
-test('downward-only stacking reports asymmetric space without failing or rewriting', t => {
-  const { output, html, input } = render(t);
+test('legacy materialized lane whitespace is reported without rewriting', t => {
+  const rendered = render(t);
+  // Older artifacts can retain large lane bodies. Keep content fixed and add
+  // unused space below the lane to reproduce the observable legacy defect.
+  const html = rendered.html.replace(/(<rect\b[^>]*data-composition-frame-id="lane-0"[^>]*height=")(\d+)(")/, (_, a, height, b) => a + (Number(height) + 400) + b)
+    .replace(/(<svg viewBox="0 0 \d+ )(\d+)(")/, (_, a, height, b) => a + (Number(height) + 400) + b);
+  const { output, input } = rendered;
+  fs.writeFileSync(output, html);
   const original = fs.readFileSync(input, 'utf8');
   const report = check(output);
   const space = report.composition.workflowSpacing;
@@ -58,8 +64,8 @@ test('downward-only stacking reports asymmetric space without failing or rewriti
   const lane = space.lanes[0];
   assert.equal(lane.frameId, 'lane-0');
   assert.deepEqual(lane.nodeIds, ['n0', 'n1', 'n2']);
-  assert.ok(lane.emptyTopPx > 250);
-  assert.ok(lane.emptyBottomPx < 10);
+  assert.ok(lane.emptyTopPx < 10);
+  assert.ok(lane.emptyBottomPx > 250);
   assert.equal(lane.reviewSuggested, true);
   assert.deepEqual(report.composition.summary, { errors: 0, warnings: 0 });
   assert.equal(summary(report).layoutReviewRecommendation.action, 'inspect-workflow-spacing');
@@ -71,24 +77,24 @@ test('downward-only stacking reports asymmetric space without failing or rewriti
   assert.equal(fs.readFileSync(input, 'utf8'), original);
 });
 
-test('centering alone clears the advice while preserving relative gaps and content', t => {
+test('upstream auto-centering preserves relative gaps for translated offsets', t => {
   const before = workflow();
   const after = structuredClone(before);
   after.nodes.forEach(node => { node.yOffset -= 140; });
   const a = render(t, before);
   const b = render(t, after);
-  assert.equal(check(a.output).composition.workflowSpacing.reviewSuggested, true);
+  assert.equal(check(a.output).composition.workflowSpacing.reviewSuggested, false);
   assert.equal(check(b.output).composition.workflowSpacing.reviewSuggested, false);
   assert.equal(summary(check(b.output)).layoutReviewRecommendation, undefined);
   assert.deepEqual(after.edges, before.edges);
   assert.deepEqual(after.nodes.map(({ yOffset, ...node }) => node), before.nodes.map(({ yOffset, ...node }) => node));
-  assert.ok(Number(b.html.match(/<svg viewBox="0 0 \d+ (\d+)"/)[1]) < Number(a.html.match(/<svg viewBox="0 0 \d+ (\d+)"/)[1]));
+  assert.equal(Number(b.html.match(/<svg viewBox="0 0 \d+ (\d+)"/)[1]), Number(a.html.match(/<svg viewBox="0 0 \d+ (\d+)"/)[1]));
 });
 
-test('upward-only stacking also exposes excess bottom space', t => {
+test('upstream auto-centering removes unused space for negative offsets', t => {
   const space = check(render(t, workflow([-280, -140, 0])).output).composition.workflowSpacing;
-  assert.equal(space.reviewSuggested, true);
-  assert.ok(space.lanes[0].emptyBottomPx > 250);
+  assert.equal(space.reviewSuggested, false);
+  assert.ok(space.lanes[0].emptyBottomPx < 10);
   assert.ok(space.lanes[0].emptyTopPx < 10);
 });
 
@@ -129,12 +135,12 @@ test('authored relationship labels reserve their rendered lane space', t => {
   assert.equal(fs.readFileSync(input, 'utf8'), original);
 });
 
-test('group titles and brand badges do not hide empty lane content', t => {
+test('upstream auto-centering keeps group titles and brand badges in compact lanes', t => {
   const spec = workflow();
   spec.groups = [{ id: 'stages', lane: 'work', fromCol: 0, toCol: 0, label: 'Stages' }];
   spec.nodes[0].brand = 'github';
   const { output } = render(t, spec);
-  assert.equal(check(output).composition.workflowSpacing.reviewSuggested, true);
+  assert.equal(check(output).composition.workflowSpacing.reviewSuggested, false);
   spec.nodes.forEach(node => { node.yOffset -= 140; });
   assert.equal(check(render(t, spec).output).composition.workflowSpacing.reviewSuggested, false);
 });
