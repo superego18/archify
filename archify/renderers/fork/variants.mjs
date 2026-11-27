@@ -205,6 +205,9 @@ export async function checkVariantCombinations(arch, inputArgument) {
     const layouts = Object.fromEntries(results.map((result) => [
       combinationKey(arch, result.combination),
       {
+        viewBox: result.report.viewBox,
+        nodes: Object.fromEntries(asArray(result.report.components).map(box => [box.id, [box.x, box.y, box.width, box.height]])),
+        svg: remapSceneSvg(result.report.forkVariantSvg, result.connectionIndex, result.boundaryIndex),
         b: Object.fromEntries(asArray(result.report.boundaries).map((box, filtered) => [
           result.boundaryIndex[filtered],
           [box.x, box.y, box.width, box.height, ...(box.titleAt || [])],
@@ -235,17 +238,26 @@ function defaultCombination(arch) {
 function svgBlocks(lines, start, end) {
   const blocks = [];
   for (let index = start; index < end; index += 1) {
-    const line = lines[index];
-    if (/^ {8}<g[\s>]/.test(line) && !/\/>\s*$/.test(line)) {
-      let close = index + 1;
-      while (close < end && !/^ {8}<\/g>/.test(lines[close])) close += 1;
-      blocks.push({ from: index, to: close });
-      index = close;
-    } else if (/^ {8}<(path|rect)\b/.test(line)) {
-      blocks.push({ from: index, to: index });
+    if (!/^\s*<(g|a|path|rect)\b/.test(lines[index])) continue;
+    const from = index;
+    if (/^\s*<(g|a)\b/.test(lines[index])) {
+      let depth = 0;
+      do {
+        for (const token of lines[index].matchAll(/<(\/?)(g|a)\b[^>]*>/g)) {
+          if (!token[0].endsWith('/>')) depth += token[1] ? -1 : 1;
+        }
+        if (depth > 0) index += 1;
+      } while (depth > 0 && index < end);
     }
+    blocks.push({ from, to: Math.min(index, end - 1) });
   }
   return blocks;
+}
+
+function remapSceneSvg(svg, connections, boundaries) {
+  if (typeof svg !== 'string') return null;
+  return svg.replace(/(data-edge-key=")(\d+)(")/g, (_, a, id, b) => a + connections[+id] + b)
+    .replace(/(data-composition-frame-id=")(\d+)(")/g, (_, a, id, b) => a + boundaries[+id] + b);
 }
 
 function attr(text, name) {
@@ -287,17 +299,31 @@ export function withVariants(svg, arch) {
   const components = new Map(asArray(arch.components).map((component) => [component.id, component]));
   const lines = svg.split('\n');
   const close = lines.findIndex((line) => /^ {6}<\/svg>/.test(line));
+  const sceneLines = layout.svg ? layout.svg.split('\n') : [];
+  const sceneBlocks = svgBlocks(sceneLines, 0, sceneLines.findIndex(line => /<\/svg>/.test(line)));
+  const exactLegend = sceneBlocks.map(block => sceneLines.slice(block.from, block.to + 1).join('\n')).find(text => /\bdata-legend=/.test(text));
+  const exactBlocks = new Map();
+  for (const block of sceneBlocks) {
+    const text = sceneLines.slice(block.from, block.to + 1).join('\n');
+    const edgeKey = attr(text, 'data-edge-key');
+    if (edgeKey !== null) exactBlocks.set(edgeKey + ':' + (/data-detail="context"/.test(text) ? 'label' : 'path'), text);
+  }
+  const exactNodes = new Map(sceneBlocks.map(block => { const text = sceneLines.slice(block.from, block.to + 1).join('\n'); return [attr(text, 'data-node-id'), text]; }).filter(([id]) => id));
   const pool = [];
   const parked = new Set();
   for (const block of svgBlocks(lines, 0, close)) {
     const first = lines[block.from];
     const text = lines.slice(block.from, block.to + 1).join('\n');
     let visible = true;
-    const nodeId = /^ {8}<g [^>]*data-node-id="/.test(first) ? attr(first, 'data-node-id') : null;
+    const nodeId = attr(text, 'data-node-id');
     const edgeKey = attr(text, 'data-edge-key');
     const frameId = attr(first, 'data-composition-frame-id');
     if (nodeId !== null) {
       visible = visibleIn(components.get(nodeId)?.when, choice);
+      if (visible && exactNodes.has(nodeId)) {
+        lines[block.from] = exactNodes.get(nodeId).replace(/(<g\b[^>]*data-node-id="[^"]*"[^>]*)(>)/, (_, opening, end) => opening + whenAttr(components.get(nodeId)) + end);
+        for (let index = block.from + 1; index <= block.to; index += 1) parked.add(index);
+      }
     } else if (edgeKey !== null && /data-edge-from/.test(text)) {
       const shape = layout.c[edgeKey];
       visible = shape !== undefined;
@@ -322,11 +348,31 @@ export function withVariants(svg, arch) {
         if (mask && box.length >= 6) shiftLines(lines, block, box[4] - Number(attr(mask, 'x')), box[5] - Number(attr(mask, 'y')));
       }
     }
+    if (/\bdata-legend=/.test(text) && exactLegend) {
+      lines[block.from] = exactLegend;
+      for (let i = block.from + 1; i <= block.to; i += 1) parked.add(i);
+    }
+    if (visible && edgeKey !== null) {
+      const exact = exactBlocks.get(edgeKey + ':' + (/data-detail="context"/.test(text) ? 'label' : 'path'));
+      if (exact) { lines[block.from] = exact; for (let i = block.from + 1; i <= block.to; i += 1) parked.add(i); }
+    }
     if (!visible) {
       for (let index = block.from; index <= block.to; index += 1) parked.add(index);
       lines[block.from] = `\u0000${pool.length}\u0000${text}`;
       pool.push(text.replace(/^ {8}/gm, ''));
     }
+  }
+  if (layout.svg) {
+    const defs = /<defs>[\s\S]*?<\/defs>/.exec(layout.svg);
+    if (defs) {
+      const first = lines.findIndex(line => /<defs>/.test(line));
+      const last = lines.findIndex((line, index) => index >= first && /<\/defs>/.test(line));
+      if (first >= 0 && last >= first) { lines[first] = defs[0]; for (let i = first + 1; i <= last; i += 1) parked.add(i); }
+    }
+  }
+  if (layout.viewBox) {
+    const svgIndex = lines.findIndex(line => /<svg\b/.test(line));
+    if (svgIndex >= 0) lines[svgIndex] = setAttr(lines[svgIndex], 'viewBox', '0 0 ' + layout.viewBox.join(' '));
   }
   const output = [];
   lines.forEach((line, index) => {
@@ -366,7 +412,9 @@ const variantScript = (labelTop) => `(function () {
     var markup = data.pool[+slot.getAttribute('data-fork-slot')];
     var parsed = new DOMParser().parseFromString('<' + 'svg xmlns="' + NS + '">' + markup + '</' + 'svg>', 'image/svg+xml');
     Array.prototype.slice.call(parsed.documentElement.childNodes).forEach(function (child) {
-      slot.appendChild(document.importNode(child, true));
+      var restored = document.importNode(child, true);
+      if (restored.nodeType === 1) restored.style.display = 'none';
+      slot.appendChild(restored);
     });
   });
   var frames = Array.prototype.slice.call(svg.querySelectorAll('rect[data-graph-role="structural-frame"]')).map(function (frame) {
@@ -395,6 +443,7 @@ const variantScript = (labelTop) => `(function () {
   var HOOKS = ['data-node-id', 'data-edge-from', 'data-edge-to'];
   function show(element, visible) {
     var target = element.parentNode && element.parentNode.getAttribute && element.parentNode.getAttribute('data-graph-role') === 'automatic-crossover' ? element.parentNode : element;
+    if (element.parentNode && element.parentNode.tagName && element.parentNode.tagName.toLowerCase() === 'a') target = element.parentNode;
     target.style.display = visible ? '' : 'none';
     if (visible) element.removeAttribute('data-variant-hidden');
     else element.setAttribute('data-variant-hidden', 'true');
@@ -436,6 +485,9 @@ const variantScript = (labelTop) => `(function () {
     });
     var count = document.getElementById('node-outline-count');
     if (count && document.querySelector('[data-outline-node]')) count.textContent = String(visible.length);
+    var outline = document.getElementById('node-outline');
+    if (outline) outline.hidden = visible.length < 2;
+    if (window.Archify && Archify.finder && Archify.finder.refresh) Archify.finder.refresh();
   }
   function holds(when) {
     if (!when) return true;
@@ -470,6 +522,63 @@ const variantScript = (labelTop) => `(function () {
     var kept = kinds.filter(function (kind) { return lens.select(kind); });
     if (!kept.length) lens.clear({ preserveView: true });
   }
+  function copyAttributes(target, source) {
+    Array.prototype.slice.call(target.attributes).forEach(function (attribute) {
+      if (attribute.name !== 'data-when' && !source.hasAttribute(attribute.name)) target.removeAttribute(attribute.name);
+    });
+    Array.prototype.slice.call(source.attributes).forEach(function (attribute) {
+      target.setAttribute(attribute.name, attribute.value);
+    });
+  }
+  // Use the renderer's checked scene, including text fitting, node card size,
+  // marker definitions and change badges. Keep semantic element identities so
+  // viewer indexes and delegated interactions remain attached to the same nodes.
+  function syncScene(layout) {
+    if (!layout.svg) return;
+    var parsed = new DOMParser().parseFromString(layout.svg.slice(layout.svg.indexOf('<' + 'svg'), layout.svg.indexOf('</' + 'svg>') + 6), 'image/svg+xml');
+    var scene = parsed.documentElement;
+    var definitions = scene.querySelector('defs');
+    if (definitions && svg.querySelector('defs')) svg.querySelector('defs').innerHTML = definitions.innerHTML;
+    scene.querySelectorAll('g[data-node-id]').forEach(function (source) {
+      var node = svg.querySelector('g[data-node-id="' + CSS.escape(source.getAttribute('data-node-id')) + '"]');
+      if (!node) return;
+      copyAttributes(node, source);
+      node.innerHTML = source.innerHTML;
+    });
+    scene.querySelectorAll('[data-edge-key]').forEach(function (source) {
+      var candidates = svg.querySelectorAll('[data-edge-key="' + CSS.escape(source.getAttribute('data-edge-key')) + '"]');
+      Array.prototype.forEach.call(candidates, function (target) {
+        if (target.tagName !== source.tagName) return;
+        copyAttributes(target, source);
+        if (target.tagName.toLowerCase() === 'g') target.innerHTML = source.innerHTML;
+        var sourceWrapper = source.parentNode;
+        var targetWrapper = target.parentNode;
+        if (sourceWrapper && targetWrapper && sourceWrapper.getAttribute('data-graph-role') === 'automatic-crossover' && targetWrapper.getAttribute('data-graph-role') === 'automatic-crossover') {
+          var from = sourceWrapper.querySelector('[data-graph-role="automatic-crossover-underlay"]');
+          var to = targetWrapper.querySelector('[data-graph-role="automatic-crossover-underlay"]');
+          if (from && to) copyAttributes(to, from);
+        }
+      });
+    });
+    scene.querySelectorAll('[data-composition-frame-id]').forEach(function (source) {
+      var role = source.getAttribute('data-graph-role');
+      var target = svg.querySelector('[data-composition-frame-id="' + CSS.escape(source.getAttribute('data-composition-frame-id')) + '"][data-graph-role="' + CSS.escape(role || '') + '"]');
+      if (!target) return;
+      copyAttributes(target, source);
+      if (target.tagName.toLowerCase() === 'g') target.innerHTML = source.innerHTML;
+    });
+    var sourceLegend = scene.querySelector('[data-legend]');
+    var targetLegend = svg.querySelector('[data-legend]');
+    if (targetLegend) {
+      targetLegend.style.display = sourceLegend ? '' : 'none';
+      if (sourceLegend) {
+        copyAttributes(targetLegend, sourceLegend);
+        targetLegend.innerHTML = sourceLegend.innerHTML;
+        if (window.Archify && Archify.semanticLens && Archify.semanticLens.refreshLegend) Archify.semanticLens.refreshLegend();
+      }
+    }
+    if (layout.viewBox) svg.setAttribute('viewBox', '0 0 ' + layout.viewBox.join(' '));
+  }
   function apply() {
     // A variant that does not apply to the current choice falls back to its
     // default, which is the combination that was checked for it.
@@ -490,6 +599,7 @@ const variantScript = (labelTop) => `(function () {
     // A route was found on the previous combination's graph, so drop its
     // highlight while every element is still findable and look it up again
     // once the new combination is in place.
+    var focus = window.Archify && Archify.focus && Archify.focus.active();
     var route = routeState();
     if (route) Archify.routeProbe.clear({ updateUrl: false, preserveView: true, restoreFocus: false });
     // A kind lens counted and traced the previous combination; it is chosen
@@ -534,14 +644,19 @@ const variantScript = (labelTop) => `(function () {
         part.element.setAttribute('y', part.y + box[5] - entry.y);
       });
     });
+    syncScene(layout);
     syncIndexes();
+    if (focus && Archify.focus.setMany) {
+      var keptFocus = (Array.isArray(focus) ? focus : [focus]).filter(function (id) { return !!svg.querySelector('g[data-node-id="' + CSS.escape(id) + '"]'); });
+      if (keptFocus.length) Archify.focus.setMany(keptFocus, { toggle: false, updateUrl: false, preserveView: true, preserveRoute: true });
+    }
     if (route) restoreRoute(route);
     if (lens) restoreLens(lens);
     document.querySelectorAll('#fork-variant-panel button[data-variant]').forEach(function (button) {
       button.setAttribute('aria-pressed', String(choice[button.getAttribute('data-variant')] === button.getAttribute('data-option')));
     });
   }
-  apply();
+  // Defer the first apply until viewer indexes have registered the union.
   // Browser checks walk every combination through this hook.
   window.__archifyVariants = {
     keys: Object.keys(data.layouts),
@@ -673,8 +788,8 @@ const variantScript = (labelTop) => `(function () {
     style.textContent = '[data-variant-hidden]{display:none !important}#fork-variant-panel button[aria-pressed="true"]{background:var(--frontend-stroke) !important;color:var(--toolbar-menu-bg) !important;font-weight:600;}';
     box.appendChild(style);
     chip.parentNode.insertBefore(box, chip.nextSibling);
-    apply();
   }
-  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', panel);
-  else panel();
+  function start() { panel(); apply(); }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start);
+  else start();
 })();`;

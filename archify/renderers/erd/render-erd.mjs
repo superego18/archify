@@ -21,6 +21,7 @@ import {
 } from '../shared/legend.mjs';
 import { nodeTextFit, fittedNodeFontSize } from '../shared/text-fit.mjs';
 import { translateMessage as i18nText } from '../shared/i18n.mjs';
+import { changeEdgeAttrs, changeEdgeLabelExtraWidth, changeItemAttrs, changeLegendEntries, changeNodeAttrs, changeReviewFor, changeStrokeVar, isChangeMarked, nodeChangeBadgePos, renderChangeBadge, renderChangeEdgePrefix, renderChangeLegendSwatch } from '../shared/change-marks.mjs';
 import {
   DEFAULT_ER_GRID,
   bandedLayout,
@@ -133,13 +134,36 @@ function renderKeyGlyphs(attribute, x0, baseline) {
 // renderer can never disagree about a box's height.
 const metrics = grid ?? DEFAULT_ER_GRID;
 
-// Width resolution lives in the grid module so placement and measurement cannot
-// disagree about an entity that omits `width`.
-const entityWidth = (entity) => resolvedEntityWidth(entity, grid);
+// Widening a table moves grid columns and route endpoints, just like widening
+// a relationship-label gap. Leave those coordinates alone when they are pinned.
+const autoGridGeometry = grid && !Array.isArray(er.meta?.viewBox)
+  && !asArray(er.entities).some((entity) => Array.isArray(entity.pos))
+  && !asArray(er.relationships).some((relationship) => relationship.via?.length || relationship.labelAt
+    || (relationship.route && relationship.route !== 'auto')
+    || relationship.channelX !== undefined || relationship.channelY !== undefined);
+
+function rowTextWidth(attribute) {
+  const nameWidth = textUnits(attribute.name) * nodeTextFit.widthFactor * layout.rowFont;
+  const typeWidth = textUnits(attributeTypeText(attribute)) * nodeTextFit.widthFactor * layout.typeFont;
+  return nameWidth + (typeWidth ? typeWidth + 8 : 0);
+}
+
+function entityDiffGutter(entity) {
+  return asArray(entity.attributes).some(isChangeMarked) ? 18 : 0;
+}
+
+function rowInsets(entity) {
+  return layout.padX * 2 + entityDiffGutter(entity) + keyColumnWidth(entity);
+}
 
 const measuredEntities = asArray(er.entities).map((entity) => {
   const attributes = asArray(entity.attributes);
-  const width = entityWidth(entity);
+  const baseWidth = resolvedEntityWidth(entity, grid);
+  let width = baseWidth;
+  if (autoGridGeometry && er.layout?.entityW === undefined && entity.width === undefined) {
+    const widestRow = attributes.reduce((max, attribute) => Math.max(max, rowTextWidth(attribute)), 0);
+    width = Math.max(baseWidth, Math.ceil(widestRow + rowInsets(entity)));
+  }
   return {
     ...entity,
     attributes,
@@ -157,7 +181,7 @@ const RELATIONSHIP_LABEL_FONT = 9;
 // legend measures must be the same rectangle, or a label can sit on a table edge
 // with no diagnostic (the checks would be measuring a narrower box than the ink).
 const RELATIONSHIP_LABEL_ADVANCE = 0.62;
-const relationshipLabelWidth = (label) => Math.max(30, textUnits(label) * RELATIONSHIP_LABEL_FONT * RELATIONSHIP_LABEL_ADVANCE + 10);
+const relationshipLabelWidth = (label, relationship = null) => Math.max(30, textUnits(label) * RELATIONSHIP_LABEL_FONT * RELATIONSHIP_LABEL_ADVANCE + 10) + changeEdgeLabelExtraWidth(relationship);
 
 // A label between two neighbouring columns is drawn in the gap between them:
 // on the straight line of a same-row relationship, or across the channel of a
@@ -168,14 +192,9 @@ const relationshipLabelWidth = (label) => Math.max(30, textUnits(label) * RELATI
 // such gap widens just enough for its widest label to clear both glyphs.
 const LABEL_GLYPH_CLEARANCE = 24 + 4;
 function labelColumnGaps() {
-  if (!grid || Array.isArray(er.meta?.viewBox)) return null;
+  if (!autoGridGeometry) return null;
   const rawEntities = asArray(er.entities);
   const rawRelationships = asArray(er.relationships);
-  const absolute = rawEntities.some((entity) => Array.isArray(entity.pos))
-    || rawRelationships.some((relationship) => relationship.via?.length || relationship.labelAt
-      || (relationship.route && relationship.route !== 'auto')
-      || relationship.channelX !== undefined || relationship.channelY !== undefined);
-  if (absolute) return null;
   const byId = new Map(rawEntities.map((entity) => [entity.id, entity]));
   const gaps = new Map();
   for (const relationship of rawRelationships) {
@@ -184,7 +203,7 @@ function labelColumnGaps() {
     const to = byId.get(relationship.to);
     if (![from?.col, to?.col].every(Number.isInteger) || Math.abs(from.col - to.col) !== 1) continue;
     const gap = Math.min(from.col, to.col);
-    const demand = Math.ceil(relationshipLabelWidth(relationship.label) + LABEL_GLYPH_CLEARANCE * 2);
+    const demand = Math.ceil(relationshipLabelWidth(relationship.label, relationship) + LABEL_GLYPH_CLEARANCE * 2);
     gaps.set(gap, Math.max(gaps.get(gap) || 0, demand));
   }
   return gaps.size ? gaps : null;
@@ -296,14 +315,27 @@ function domainBandCaption(box) {
   return { x: box.x + 10, y: box.y + 13 };
 }
 
+// Each domain owns one hue that its band and its tables share, so a table's
+// domain reads from its header before the band caption is found. Untagged
+// tables keep the schema's database hue.
+const DOMAIN_HUES = ['database', 'frontend', 'backend', 'cloud', 'messagebus', 'security'];
+const domainHue = new Map();
+for (const entity of entities.values()) {
+  if (entity.tag && !domainHue.has(entity.tag)) domainHue.set(entity.tag, DOMAIN_HUES[domainHue.size % DOMAIN_HUES.length]);
+}
+const hueClassOf = (tag) => `er-hue-${(tag && domainHue.get(tag)) || 'database'}`;
+
 function renderDomainBands() {
   if (!domainGroups.length) return '';
   return domainGroups.map(({ tag, members }) => {
     const box = domainBandBox(members);
     const caption = domainBandCaption(box);
-    return `        <g data-domain-band="${esc(tag)}">
-          <rect x="${box.x}" y="${box.y}" width="${box.width}" height="${box.height}" rx="8" class="c-lane" stroke-width="1"/>
-          <text data-domain-label="" x="${caption.x}" y="${caption.y}" class="t-muted" font-size="9" font-weight="700">${esc(tag)}</text>
+    const pillWidth = Math.ceil(textUnits(tag) * (9 * nodeTextFit.widthFactor + 0.8) + 14);
+    return `        <g data-domain-band="${esc(tag)}" class="${hueClassOf(tag)}">
+          <rect x="${box.x}" y="${box.y}" width="${box.width}" height="${box.height}" rx="12" class="c-lane er-band" stroke-width="1"/>
+          <rect x="${caption.x - 2}" y="${box.y - 7}" width="${pillWidth}" height="15" rx="7.5" class="c-mask"/>
+          <rect x="${caption.x - 2}" y="${box.y - 7}" width="${pillWidth}" height="15" rx="7.5" class="er-band-pill"/>
+          <text data-domain-label="" x="${caption.x + 5}" y="${box.y + 3.6}" class="t-muted er-band-label" font-size="9" font-weight="700">${esc(tag)}</text>
         </g>`;
   }).join('\n');
 }
@@ -345,7 +377,8 @@ function markerStyleOf(relationship) {
 function cardinalityMarkerId(relationship, endpoint) {
   const cardinality = cardinalityOf(relationship, endpoint);
   const optional = optionalOf(relationship, endpoint) ? '-optional' : '';
-  return `er-${cardinality}${optional}-${endpoint === 'from' ? 'start' : 'end'}`;
+  const change = changeStrokeVar(relationship) ? `-change-${relationship.change}` : '';
+  return `er-${cardinality}${optional}-${endpoint === 'from' ? 'start' : 'end'}${change}`;
 }
 
 // Crow's foot notation: the foot opens toward the entity whose cardinality it
@@ -369,6 +402,7 @@ const MARKER_CIRCLE_X = 3.5;
 // The glyph spans y 1..15, so two ports closer than this draw overlapping
 // symbols and the side reads as one lattice instead of N cardinalities.
 const MARKER_HEIGHT = 14;
+const MARKER_STROKE_WIDTH = 1.75;
 // One glyph source for the relationship markers and the legend swatches, so the
 // legend can never teach a different symbol than the lines draw.
 function cardinalityGlyphParts({ cardinality, optional, mirror = false }) {
@@ -389,9 +423,9 @@ function cardinalityGlyphParts({ cardinality, optional, mirror = false }) {
   return parts;
 }
 
-function cardinalityMarkerMarkup(id, { cardinality, optional, mirror }) {
+function cardinalityMarkerMarkup(id, { cardinality, optional, mirror, strokeVar = '--text-muted' }) {
   const refX = mirror ? 0 : MARKER_TOE_X;
-  return `          <marker id="${esc(id)}" markerWidth="${MARKER_GLYPH_WIDTH}" markerHeight="18" refX="${refX}" refY="8" orient="auto" markerUnits="userSpaceOnUse" class="a-default" style="stroke: var(--text-muted)" stroke-width="1.75">
+  return `          <marker id="${esc(id)}" markerWidth="${MARKER_GLYPH_WIDTH}" markerHeight="18" refX="${refX}" refY="8" orient="auto" markerUnits="userSpaceOnUse" class="a-default" style="stroke: var(${strokeVar})" stroke-width="${MARKER_STROKE_WIDTH}">
             ${cardinalityGlyphParts({ cardinality, optional, mirror }).join('\n            ')}
           </marker>`;
 }
@@ -412,6 +446,22 @@ function renderCardinalityDefs() {
   }
   const markup = ids.filter((entry) => used.has(entry.key))
     .map((entry) => cardinalityMarkerMarkup(entry.id, entry));
+  const changed = new Map();
+  for (const relationship of relationships) {
+    const strokeVar = changeStrokeVar(relationship);
+    if (!strokeVar) continue;
+    for (const endpoint of ['from', 'to']) {
+      const id = cardinalityMarkerId(relationship, endpoint);
+      if (changed.has(id)) continue;
+      changed.set(id, cardinalityMarkerMarkup(id, {
+        cardinality: cardinalityOf(relationship, endpoint),
+        optional: optionalOf(relationship, endpoint),
+        mirror: endpoint === 'from',
+        strokeVar,
+      }));
+    }
+  }
+  markup.push(...changed.values());
   if (!markup.length) return '';
   return `\n          <!-- Cardinality symbols -->\n${markup.join('\n')}`;
 }
@@ -455,16 +505,40 @@ const LEGEND_GROUP_LEAD = 10;
 // The shared renderer sets labels two units above the measured font size, so
 // each entry reserves that difference and the hover pill never overlaps its
 // neighbour. Computed from the resolved label, so an authored label is measured.
-const erLegendEntries = resolveLegend(er.meta?.legend, LEGEND_CATALOG, presentKinds).map((entry, index, all) => {
-  const isKey = KEY_KINDS.has(entry.kind);
-  const lead = !isKey && index > 0 && KEY_KINDS.has(all[index - 1].kind) ? LEGEND_GROUP_LEAD : 0;
-  return {
-    ...entry,
-    lead,
-    swatchWidth: (isKey ? LEGEND_KEY_SWATCH : LEGEND_END_SWATCH) + lead,
-    trailingWidth: Math.ceil(textUnits(entry.label) * 2 * 0.62),
-  };
+// A table whose columns changed is itself part of the change, so the review
+// treats it as modified for context purposes even without an authored mark.
+const entitiesWithChangedColumns = new Set(
+  [...entities.values()]
+    .filter((entity) => asArray(entity.attributes).some((attribute) => attribute.change && attribute.change !== 'unchanged'))
+    .map((entity) => entity.id),
+);
+const changeReview = changeReviewFor({
+  nodes: [...entities.values()].map((entity) => (
+    entity.change || !entitiesWithChangedColumns.has(entity.id) ? entity : { ...entity, change: 'modified' }
+  )),
+  edges: relationships,
 });
+
+function entityChangeAttrs(entity) {
+  if (!entity.change && entitiesWithChangedColumns.has(entity.id)) {
+    return `${entity.emphasis === true ? ' data-emphasis=""' : ''} data-change-context="neighbour"`;
+  }
+  return changeNodeAttrs(changeReview, entity);
+}
+
+const erLegendEntries = [
+  ...resolveLegend(er.meta?.legend, LEGEND_CATALOG, presentKinds).map((entry, index, all) => {
+    const isKey = KEY_KINDS.has(entry.kind);
+    const lead = !isKey && index > 0 && KEY_KINDS.has(all[index - 1].kind) ? LEGEND_GROUP_LEAD : 0;
+    return {
+      ...entry,
+      lead,
+      swatchWidth: (isKey ? LEGEND_KEY_SWATCH : LEGEND_END_SWATCH) + lead,
+      trailingWidth: Math.ceil(textUnits(entry.label) * 2 * 0.62),
+    };
+  }),
+  ...changeLegendEntries(changeReview, er.meta?.legend, er.meta.locale).map((entry) => ({ ...entry, lead: 0, trailingWidth: Math.ceil(textUnits(entry.label) * 2 * 0.62) })),
+];
 
 // One layout object for the reserved legend band, shared by the sizing probe
 // and the render call so the drawing area is never sized against a different
@@ -521,7 +595,7 @@ const LANE_STEP = 12;
 
 function relationshipLabelBox(relationship) {
   const [lx, ly] = erLabelPoint(relationship);
-  const width = relationshipLabelWidth(relationship.label);
+  const width = relationshipLabelWidth(relationship.label, relationship);
   return { x: lx - width / 2, y: ly - 10, width, height: 14 };
 }
 
@@ -558,6 +632,7 @@ const { ports, pathFor, inferredSides, connectionEndpointSide } = createRouter(e
   // A cardinality glyph is 14 units tall, so ports must clear it (see
   // ERD_PORT_SPACING, which the trunk bridge is derived from).
   maxPortSpacing: ERD_PORT_SPACING,
+  minimumPortSpacing: Math.ceil(MARKER_HEIGHT + MARKER_STROKE_WIDTH),
   // Greedy planning routes each relationship against only the earlier ones, so
   // a later route could cross an earlier corridor while an empty side of the
   // table was free. Architecture's bounded readability sweep re-plans one
@@ -627,6 +702,11 @@ const TRUNK_SNAP = LANE_STEP;
 const TRUNK_BRIDGE = ERD_PORT_SPACING + 8;
 const TRUNK_CAP = 10;
 const TRUNK_LEG = 12;
+const DEFAULT_RELATIONSHIP_STROKE_WIDTH = 1.5;
+
+function relationshipStrokeWidth(relationship) {
+  return Number.isFinite(relationship.width) ? relationship.width : DEFAULT_RELATIONSHIP_STROKE_WIDTH;
+}
 
 const isHorizontalSide = (side) => (side === 'left' || side === 'right');
 
@@ -852,13 +932,17 @@ function bundledTrunkPaths() {
     const key = `${axis}:${coordinate}:${styleKey}`;
     const list = clusters.get(key) || [];
     for (const run of runs) {
-      list.push({ low: run.low, high: run.high, styleKey });
+      list.push({ low: run.low, high: run.high, styleKey, relationship });
     }
     clusters.set(key, list);
   }
   const paths = [];
+  const bridged = [];
+  const routed = relationships.filter(renderableRelationship)
+    .map((relationship) => ({ relationship, points: pathFor(relationship).points, width: relationshipStrokeWidth(relationship) }));
   for (const [key, runs] of clusters) {
     const [axis, coordinate] = key.split(':').slice(0, 2).map(Number);
+    const members = new Set(runs.map((run) => run.relationship));
     runs.sort((left, right) => left.low - right.low);
     const merged = [];
     for (const run of runs) {
@@ -877,7 +961,20 @@ function bundledTrunkPaths() {
         const probe = axis === 0
           ? { start: [coordinate, last.high], end: [coordinate, segment.low] }
           : { start: [last.high, coordinate], end: [segment.low, coordinate] };
-        if (![...entities.values()].some((entity) => segmentIntersectsRect(probe, entity))) {
+        // 桥接不在任何逻辑关系中，必须检查它实际增加的墨迹。同簇成员可以共享总线；
+        // 无关路线和已补出的其他桥接一旦交叉、相接或重叠，就保留两段独立主干。
+        const box = {
+          x: probe.start[0], y: probe.start[1],
+          width: probe.end[0] - probe.start[0], height: probe.end[1] - probe.start[1],
+        };
+        // 两条线的半宽之和才是描边的接触边界，显式加粗关系也使用实际绘制宽度。
+        const conflicts = routed.some(({ relationship, points, width }) => !members.has(relationship)
+          && points.slice(1).some((end, index) => segmentIntersectsRect(
+            { start: points[index], end }, box, (DEFAULT_RELATIONSHIP_STROKE_WIDTH + width) / 2,
+          )))
+          || bridged.some((other) => segmentIntersectsRect(other, box, DEFAULT_RELATIONSHIP_STROKE_WIDTH));
+        if (!conflicts && ![...entities.values()].some((entity) => segmentIntersectsRect(probe, entity))) {
+          bridged.push(probe);
           last.high = segment.high;
           continue;
         }
@@ -889,7 +986,7 @@ function bundledTrunkPaths() {
       const points = axis === 0
         ? [[coordinate, segment.low], [coordinate, segment.high]]
         : [[segment.low, coordinate], [segment.high, coordinate]];
-      paths.push(`        <path data-er-trunk="" data-composition-points="${routePointsValue(points)}" d="${roundedPath(points, 8)}" class="${cls}" stroke-width="1.5"/>`);
+      paths.push(`        <path data-er-trunk="" data-composition-points="${routePointsValue(points)}" d="${roundedPath(points, 8)}" class="${cls}" stroke-width="${DEFAULT_RELATIONSHIP_STROKE_WIDTH}"/>`);
     }
   }
   return paths.join('\n');
@@ -934,7 +1031,7 @@ function cardinalityGlyphBox(point, side) {
   const placeable = relationships.filter(renderableRelationship);
   const labels = placeable.filter((relationship) => relationship.label).map((relationship) => {
     const [lx, ly] = defaultErLabelPoint(relationship);
-    const width = relationshipLabelWidth(relationship.label);
+    const width = relationshipLabelWidth(relationship.label, relationship);
     return {
       relation: relationship, relationIndex: relationships.indexOf(relationship), label: relationship.label,
       x: lx - width / 2, y: ly - 10, width, height: 14, lx, ly,
@@ -1009,12 +1106,6 @@ function laneCandidates(context) {
 // ---- Validation --------------------------------------------------------------
 function renderableRelationship(relationship) {
   return entities.has(relationship.from) && entities.has(relationship.to);
-}
-
-function rowTextWidths(attribute) {
-  const name = textUnits(attribute.name) * nodeTextFit.widthFactor;
-  const type = attribute.type ? textUnits(attribute.type) * nodeTextFit.widthFactor : 0;
-  return { name, type };
 }
 
 // The header carries one string: the table title. A domain that earns a band is
@@ -1114,7 +1205,7 @@ function validateEr() {
       supportedFixes: ['Widen layout.gapX/gapY past the band padding.', 'Split the tag so each band covers only its own tables.'],
     });
   }
-  validateErGridPlacement(er, grid, bands, problems);
+  validateErGridPlacement({ ...er, entities: measuredEntities }, grid, bands, problems);
   const seenEntityIds = new Set();
   for (const [entityIndex, entity] of asArray(er.entities).entries()) {
     if (seenEntityIds.has(entity.id)) problems.push(`Entity ids must be unique; "${entity.id}" is declared twice.`);
@@ -1123,33 +1214,35 @@ function validateEr() {
     if (!Number.isFinite(entity.width) && entity.width !== undefined) {
       problems.push(`Entity "${entity.id}" width must be a finite number.`);
     }
+    const { width } = measuredEntities[entityIndex];
+    const insets = rowInsets(entity);
+    const available = width - insets;
     const seenColumns = new Set();
     for (const [attributeIndex, attribute] of asArray(entity.attributes).entries()) {
       if (seenColumns.has(attribute.name)) {
         problems.push(`Entity "${entity.id}" declares attribute "${attribute.name}" twice.`);
       }
       seenColumns.add(attribute.name);
-      const { name: nameUnits, type: typeUnits } = rowTextWidths(attribute);
-      // entity.width is optional; validateEr sees the authored object, so the
-      // overflow check must use the resolved width or an omitted width turns the
-      // available space into NaN and silently skips the diagnostic.
-      const available = entityWidth(entity) - layout.padX * 2 - keyColumnWidth(entity);
-      const needed = nameUnits * layout.rowFont + (typeUnits ? typeUnits * layout.typeFont + 8 : 0);
+      const needed = rowTextWidth(attribute);
       if (needed > available) {
-        const requiredEntityWidth = Math.ceil(needed + layout.padX * 2 + keyColumnWidth(entity));
+        const requiredEntityWidth = Math.ceil(needed + insets);
         const fix = `For this attribute row's text capacity, set entities[${entityIndex}].width to at least ${requiredEntityWidth}px, preserving the attribute name, type and key roles.`;
+        const supportedFixes = [fix];
+        if (autoGridGeometry && er.layout?.entityW !== undefined && entity.width === undefined) {
+          supportedFixes.push('Remove layout.entityW to size tables without an explicit width from their attribute rows.');
+        }
         const message = `Entity "${entity.id}" attribute ${attributeIndex} "${attribute.name}" needs ${Math.ceil(needed)}px of text but only ${Math.floor(available)}px is available — ${fix}`;
         problems.push(message);
         attributeDetails.push({
           code: 'erd/attribute-text-capacity', severity: 'error', message,
           subject: { diagramType: 'erd', entityId: entity.id, attributeIndex, attributeName: attribute.name },
           evidence: {
-            entityWidth: entityWidth(entity), requiredEntityWidth,
+            entityWidth: width, requiredEntityWidth,
             availableTextWidth: available, requiredTextWidth: needed,
             paddingWidth: layout.padX * 2, keyColumnWidth: keyColumnWidth(entity),
             nameFontSize: layout.rowFont, typeFontSize: layout.typeFont,
           },
-          supportedFixes: [fix],
+          supportedFixes,
         });
       }
     }
@@ -1323,6 +1416,7 @@ function validateEr() {
 
 function buildLayoutReport() {
   return {
+    ok: true,
     diagram_type: 'erd',
     viewBox,
     layout,
@@ -1338,8 +1432,15 @@ function buildLayoutReport() {
 }
 
 // ---- Rendering ---------------------------------------------------------------
+// A column whose type changed shows both types in its type slot.
+function attributeTypeText(attribute) {
+  if (!attribute.type) return '';
+  return attribute.previousType ? `${attribute.previousType} \u2192 ${attribute.type}` : attribute.type;
+}
+
 function renderEntityColumnRows(entity) {
   const keyColumn = keyColumnWidth(entity);
+  const diffGutter = entityDiffGutter(entity);
   return entity.attributes.map((attribute, index) => {
     const rowTop = entity.y + metrics.headerH + index * metrics.rowH;
     const baseline = rowTop + metrics.rowH - 5;
@@ -1347,24 +1448,32 @@ function renderEntityColumnRows(entity) {
     // it: the Viewer's reader sizes the diagram from the texts that declare the
     // level themselves, so a field that is only context inside a group would be
     // shrunk past the readable floor on a tall schema.
-    const keyGlyph = renderKeyGlyphs(attribute, entity.x + layout.padX, baseline);
-    const nameX = entity.x + layout.padX + keyColumn;
-    const typeSpace = attribute.type ? Math.min(96, textUnits(attribute.type) * layout.typeFont * nodeTextFit.widthFactor) : 0;
+    const keyGlyph = renderKeyGlyphs(attribute, entity.x + layout.padX + diffGutter, baseline);
+    const nameX = entity.x + layout.padX + diffGutter + keyColumn;
+    const typeText = attributeTypeText(attribute);
+    const typeSpace = typeText ? textUnits(typeText) * layout.typeFont * nodeTextFit.widthFactor : 0;
+    const changeBadge = renderChangeBadge(attribute, { x: entity.x + layout.padX + 7, y: baseline - 4, size: 'row' });
+    const nameAvailable = Math.max(40, entity.x + entity.width - layout.padX - typeSpace - (typeSpace ? 8 : 0) - nameX);
     const nameFontSize = fittedNodeFontSize(
       attribute.name,
-      Math.max(40, entity.x + entity.width - layout.padX - typeSpace - nameX),
+      nameAvailable + nodeTextFit.horizontalPadding,
       layout.rowFont,
       layout.rowFontMinimum,
     );
-    const type = attribute.type
-      ? `<text data-detail="context" x="${entity.x + entity.width - layout.padX}" y="${baseline}" class="er-type" font-size="${layout.typeFont}" text-anchor="end">${esc(attribute.type)}</text>`
+    const type = typeText
+      ? `<text data-detail="context" x="${entity.x + entity.width - layout.padX}" y="${baseline}" class="er-type"${attribute.previousType ? ' data-er-type-change=""' : ''} font-size="${layout.typeFont}" text-anchor="end">${esc(typeText)}</text>`
       : '';
-    return `          <g data-detail="context" data-er-row="${index}">
+    const zebra = index % 2
+      ? `<rect x="${entity.x + 4}" y="${rowTop + 1}" width="${entity.width - 8}" height="${metrics.rowH - 2}" rx="4" class="er-zebra"/>`
+      : '';
+    const primary = keyRoles(attribute).includes('pk');
+    return `          <g data-detail="context" data-er-row="${index}"${changeItemAttrs(attribute)}>
             <line x1="${entity.x}" y1="${rowTop}" x2="${entity.x + entity.width}" y2="${rowTop}" class="c-grid er-row-rule" stroke-width="0.5"/>
+            ${zebra}
             ${keyGlyph}
-            <text data-detail="context" x="${nameX}" y="${baseline}" class="t-primary" font-size="${nameFontSize}">${esc(attribute.name)}</text>
-            ${type}
-          </g>`;
+            <text data-detail="context" x="${nameX}" y="${baseline}" class="t-primary${primary ? ' er-name-pk' : ''}" font-size="${nameFontSize}">${esc(attribute.name)}</text>
+            ${type}${changeBadge ? `\n            ${changeBadge}` : ''}
+          </g>`.replace(/[ \t]+$/gm, '');
   }).join('\n');
 }
 
@@ -1378,15 +1487,18 @@ function renderEntity(entity) {
     context: i18nText(er.meta.locale, 'node.context.erd'),
   };
   const rows = renderEntityColumnRows(entity);
-  return `        <g ${focusNodeAttrs(entity.id, entity.label, passport, er.meta.locale)}>
+  const r = 8;
+  const changeBadge = renderChangeBadge(entity, nodeChangeBadgePos(entity, { rx: 8 }));
+  return `        <g ${focusNodeAttrs(entity.id, entity.label, passport, er.meta.locale)}${entityChangeAttrs(entity)} class="${hueClassOf(entity.tag)}">
           ${focusNodeTitle(entity.label, passport)}
-          <rect x="${entity.x}" y="${entity.y}" width="${entity.width}" height="${entity.height}" rx="5" class="c-mask"/>
-          <rect x="${entity.x}" y="${entity.y}" width="${entity.width}" height="${entity.height}" rx="5" class="c-database er-table"${animateAttr(er.meta, 'node', entitySteps.get(entity.id))} stroke-width="1.5"/>
-          <path class="er-table-header" d="M ${entity.x + 5} ${entity.y} H ${entity.x + entity.width - 5} Q ${entity.x + entity.width} ${entity.y} ${entity.x + entity.width} ${entity.y + 5} V ${header} H ${entity.x} V ${entity.y + 5} Q ${entity.x} ${entity.y} ${entity.x + 5} ${entity.y} Z"/>
+          <rect x="${entity.x}" y="${entity.y}" width="${entity.width}" height="${entity.height}" rx="${r}" class="c-mask"/>
+          <rect x="${entity.x}" y="${entity.y}" width="${entity.width}" height="${entity.height}" rx="${r}" class="c-database er-table"${animateAttr(er.meta, 'node', entitySteps.get(entity.id))} stroke-width="1.2"/>
+          <path class="er-table-header" d="M ${entity.x + r} ${entity.y} H ${entity.x + entity.width - r} A ${r} ${r} 0 0 1 ${entity.x + entity.width} ${entity.y + r} V ${header} H ${entity.x} V ${entity.y + r} A ${r} ${r} 0 0 1 ${entity.x + r} ${entity.y} Z"/>
+          <path class="er-table-cap" d="M ${entity.x + 12} ${entity.y + 1.4} H ${entity.x + entity.width - 12}" stroke-width="2.6" stroke-linecap="round" fill="none"/>
           ${renderSemanticSigil('database', { x: entity.x + 8, y: entity.y + 7, size: 14 })}
-          <text data-node-label="" x="${labelX}" y="${entity.y + labelY}" class="t-primary" font-size="${labelFont}" font-weight="700" text-anchor="middle">${esc(entity.label)}</text>
-          <line x1="${entity.x}" y1="${header}" x2="${entity.x + entity.width}" y2="${header}" class="c-grid" stroke-width="1"/>
-${rows}
+          <text data-node-label="" x="${labelX}" y="${entity.y + labelY}" class="t-primary er-title" font-size="${labelFont}" font-weight="700" text-anchor="middle">${esc(entity.label)}</text>
+          <line x1="${entity.x}" y1="${header}" x2="${entity.x + entity.width}" y2="${header}" class="c-grid er-header-rule" stroke-width="1"/>
+${rows}${changeBadge ? `\n          ${changeBadge}` : ''}
         </g>`;
 }
 
@@ -1394,17 +1506,17 @@ function renderRelationshipPath(relationship, index) {
   const [cls] = arrowClassMap[markerStyleOf(relationship)] || arrowClassMap.default;
   const routed = pathFor(relationship);
   const d = bundledRelationshipD(routed, relationshipTrunkRuns(relationship));
-  const strokeWidth = Number.isFinite(relationship.width) ? relationship.width : 1.5;
-  return `        <path ${focusEdgeAttrs(relationship.from, relationship.to, relationship.label, index, relationship.id)} data-er-ends="${relationshipEnds(relationship).join(' ')}" data-composition-points="${routePointsValue(routed.points)}" d="${d}" class="${cls}"${animateAttr(er.meta, 'edge', index)} stroke-width="${strokeWidth}" marker-start="url(#${cardinalityMarkerId(relationship, 'from')})" marker-end="url(#${cardinalityMarkerId(relationship, 'to')})"/>`;
+  const strokeWidth = relationshipStrokeWidth(relationship);
+  return `        <path ${focusEdgeAttrs(relationship.from, relationship.to, relationship.label, index, relationship.id)}${changeEdgeAttrs(changeReview, relationship)} data-er-ends="${relationshipEnds(relationship).join(' ')}" data-composition-points="${routePointsValue(routed.points)}" d="${d}" class="${cls}"${animateAttr(er.meta, 'edge', index)} stroke-width="${strokeWidth}" marker-start="url(#${cardinalityMarkerId(relationship, 'from')})" marker-end="url(#${cardinalityMarkerId(relationship, 'to')})"/>`;
 }
 
 function renderRelationshipLabel(relationship, index) {
   if (!relationship.label) return '';
   const [lx, ly] = erLabelPoint(relationship);
   const box = relationshipLabelBox(relationship);
-  return `        <g data-detail="context" ${focusEdgeAttrs(relationship.from, relationship.to, relationship.label, index, relationship.id)} data-er-ends="${relationshipEnds(relationship).join(' ')}">
+  return `        <g data-detail="context" ${focusEdgeAttrs(relationship.from, relationship.to, relationship.label, index, relationship.id)}${changeEdgeAttrs(changeReview, relationship)} data-er-ends="${relationshipEnds(relationship).join(' ')}">
           <rect x="${box.x}" y="${box.y}" width="${box.width}" height="${box.height}" rx="3" class="c-mask"/>
-          <text x="${lx}" y="${ly}" class="${variantAccent(relationship.variant)}" font-size="${RELATIONSHIP_LABEL_FONT}" text-anchor="middle">${esc(relationship.label)}</text>
+          <text x="${lx}" y="${ly}" class="${variantAccent(relationship.variant)}" font-size="${RELATIONSHIP_LABEL_FONT}" text-anchor="middle">${renderChangeEdgePrefix(relationship)}${esc(relationship.label)}</text>
         </g>`;
 }
 
@@ -1412,6 +1524,8 @@ function renderRelationshipLabel(relationship, index) {
 // route meeting a table edge, carrying the marker's own glyph, ink, and weight,
 // so the legend shows the symbol in the context the diagram draws it.
 function legendSwatch(entry) {
+  const changeSwatch = renderChangeLegendSwatch(entry);
+  if (changeSwatch) return changeSwatch;
   const x = entry.x + entry.lead;
   const centerY = entry.baseline - 4;
   const hit = `<rect class="er-legend-hit" tabindex="0" role="img" aria-label="${esc(entry.label)}" x="${x - 6}" y="${entry.baseline - 15}" width="${entry.width - entry.lead + 12}" height="22" rx="11"/>`;
@@ -1472,10 +1586,24 @@ function renderSvg() {
 ${svgAccessibleText(er.meta, 'erd')}
 ${renderDefinitions(renderCardinalityDefs())}
         <style>
-          svg[data-erd-ui="cards"] .er-table { fill: var(--mask); stroke: var(--lane-stroke); }
-          svg[data-erd-ui="cards"] .er-table-header { fill: var(--database-fill); stroke: none; }
-          svg[data-erd-ui="cards"] .er-row-rule { stroke: var(--lane-stroke); stroke-opacity: .55; }
-          svg[data-erd-ui="cards"] .er-type { fill: var(--text-muted); }
+${DOMAIN_HUES.map((hue) => `          svg[data-erd-ui="cards"] .er-hue-${hue} { --er-hue: var(--${hue}-stroke); --er-wash: var(--${hue}-fill); }`).join('\n')}
+${changeReview.active ? `          svg[data-erd-ui="cards"] [data-domain-band] { --er-hue: var(--text-dim); --er-wash: color-mix(in srgb, var(--text-dim) 10%, var(--mask)); }
+          svg[data-erd-ui="cards"] [data-node-id][data-change-context] { --er-hue: var(--text-dim); --er-wash: color-mix(in srgb, var(--text-dim) 8%, var(--mask)); }
+          svg[data-erd-ui="cards"] [data-node-id][data-change="added"] { --er-hue: var(--backend-stroke); --er-wash: color-mix(in srgb, var(--backend-stroke) 14%, var(--mask)); }
+          svg[data-erd-ui="cards"] [data-node-id][data-change="modified"] { --er-hue: var(--cloud-stroke); --er-wash: color-mix(in srgb, var(--cloud-stroke) 15%, var(--mask)); }
+          svg[data-erd-ui="cards"] [data-node-id][data-change="removed"] { --er-hue: var(--security-stroke); --er-wash: color-mix(in srgb, var(--security-stroke) 9%, var(--mask)); }
+` : ''}          svg[data-erd-ui="cards"] .er-band { fill: color-mix(in srgb, var(--er-hue) 4%, transparent); stroke: color-mix(in srgb, var(--er-hue) 20%, transparent); stroke-dasharray: none; }
+          svg[data-erd-ui="cards"] .er-band-pill { fill: var(--er-wash); stroke: color-mix(in srgb, var(--er-hue) 30%, transparent); stroke-width: .8; }
+          svg[data-erd-ui="cards"] .er-band-label { fill: var(--er-hue); letter-spacing: .08em; text-transform: uppercase; }
+          svg[data-erd-ui="cards"] .er-table { fill: var(--mask); stroke: color-mix(in srgb, var(--er-hue) 34%, var(--lane-stroke)); }
+          svg[data-erd-ui="cards"] .er-table-header { fill: var(--er-wash); stroke: none; }
+          svg[data-erd-ui="cards"] .er-table-cap { stroke: var(--er-hue); pointer-events: none; }
+          svg[data-erd-ui="cards"] .er-header-rule { stroke: color-mix(in srgb, var(--er-hue) 30%, var(--lane-stroke)); }
+          svg[data-erd-ui="cards"] [class*="er-hue-"] .semantic-sigil { color: var(--er-hue); }
+          svg[data-erd-ui="cards"] .er-row-rule { stroke-opacity: 0; }
+          svg[data-erd-ui="cards"] .er-zebra { fill: color-mix(in srgb, var(--er-hue) 6%, transparent); }
+          svg[data-erd-ui="cards"] .er-name-pk { font-weight: 700; }
+          svg[data-erd-ui="cards"] .er-type { fill: var(--text-muted); opacity: .86; }
           svg[data-erd-ui="cards"] .er-key-badge { fill: var(--database-fill); stroke: none; }
           svg[data-erd-ui="cards"] .er-key-badge[data-er-badge="fk"] { fill: var(--messagebus-fill); }
           svg[data-erd-ui="cards"] .er-key-badge[data-er-badge="uk"] { fill: none; stroke: var(--lane-stroke); }
@@ -1523,15 +1651,17 @@ ${renderLegend()}
 
 validateEr();
 if (layoutJsonMode) {
-  console.log(JSON.stringify(buildLayoutReport(), null, 2));
-  process.exit(0);
+  // No process.exit() here: let the write drain first, since exit would
+  // discard the part of the report still buffered for a pipe.
+  process.stdout.write(`${JSON.stringify(buildLayoutReport(), null, 2)}\n`);
+} else {
+  writeDiagram({
+    outPath,
+    template,
+    diagramType: 'erd',
+    meta: er.meta,
+    svg: renderSvg(),
+    cards: er.cards,
+    sourceEvidence,
+  });
 }
-writeDiagram({
-  outPath,
-  template,
-  diagramType: 'erd',
-  meta: er.meta,
-  svg: renderSvg(),
-  cards: er.cards,
-  sourceEvidence,
-});

@@ -616,6 +616,7 @@
         select(button.getAttribute('data-kind'));
       });
       kindsRoot.addEventListener('keydown', function (event) {
+        if (event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return;
         var buttons = Array.prototype.slice.call(kindsRoot.querySelectorAll('button:not(:disabled)'));
         var index = buttons.indexOf(document.activeElement);
         var next = null;
@@ -626,6 +627,7 @@
         if (next !== null) { event.preventDefault(); buttons[next].focus(); }
       });
       panel.addEventListener('keydown', function (event) {
+        if (event.isComposing || event.keyCode === 229) return;
         if (event.key !== 'Escape') return;
         event.preventDefault();
         event.stopPropagation();
@@ -647,7 +649,7 @@
       renderKinds();
       syncFromHash();
 
-      return {
+      var api = {
         open: open,
         close: close,
         toggle: toggle,
@@ -659,4 +661,10 @@
         active: function () { return selectedKinds.length ? selectedKinds.slice() : null; },
         kinds: function () { return collectKinds().map(function (kind) { return { id: kind.id, count: kind.nodes.length }; }); }
       };
+      if (window.__archifyVariants) api.refreshLegend = function () {
+        if (!legendBridge) return;
+        Array.prototype.forEach.call(legendBridge.querySelectorAll('[data-legend-bridge-runtime]'), function (element) { element.remove(); });
+        decorateLegendBridge();
+      };
+      return api;
     })();

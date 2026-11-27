@@ -21,8 +21,12 @@ function render(t, connection) {
     components: [
       { id: 'a', type: 'backend', label: 'A', pos: [40, 225], size: [120, 60] },
       { id: 'b', type: 'database', label: 'B', pos: [300, 225], size: [120, 60] },
+      ...(Array.isArray(connection) ? [
+        { id: 'c', type: 'backend', label: 'C', pos: [40, 385], size: [120, 60] },
+        { id: 'd', type: 'database', label: 'D', pos: [300, 385], size: [120, 60] },
+      ] : []),
     ],
-    connections: [{ from: 'a', to: 'b', label: 'sync', ...connection }],
+    connections: Array.isArray(connection) ? connection : [{ from: 'a', to: 'b', label: 'sync', ...connection }],
   }));
   const result = spawnSync(process.execPath, [cli, 'render', 'architecture', source, output], { encoding: 'utf8' });
   return { result, html: () => fs.readFileSync(output, 'utf8') };
@@ -46,4 +50,33 @@ test('bidirectional must be a boolean', (t) => {
   const { result } = render(t, { bidirectional: 'yes' });
   assert.notEqual(result.status, 0);
   assert.match(result.stdout + result.stderr, /bidirectional/);
+});
+
+// Wide connections select bounded markers, which their source must mirror.
+test('bidirectional arrows mirror the selected bounded change marker', (t) => {
+  const { result, html } = render(t, { bidirectional: true, width: 6, change: 'added' });
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  const page = html();
+  const source = /marker-start="url\(#([^)]*)\)"/.exec(page)?.[1];
+  assert.ok(source);
+  assert.match(source, /^arrowhead-bounded-/);
+  assert.ok(page.includes('<marker id="' + source + '"'));
+  assert.match(page, /markerWidth="24"[^>]*orient="auto-start-reverse"/);
+});
+
+test('mixed-width bidirectional connections share a stroke-scaled source marker', (t) => {
+  const { result, html } = render(t, [
+    { from: 'a', to: 'b', width: 1, bidirectional: true },
+    { from: 'c', to: 'd', width: 2, bidirectional: true },
+  ]);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  const page = html();
+  const sources = [...page.matchAll(/marker-start="url\(#([^)]*)\)"/g)].map(match => match[1]);
+  assert.deepEqual(sources, ['arrowhead-start', 'arrowhead-start']);
+  const definition = /<marker id="arrowhead-start"[^>]*>/.exec(page)?.[0];
+  assert.ok(definition);
+  assert.match(definition, /markerUnits="strokeWidth"/);
+  assert.match(definition, /markerWidth="10"/);
+  assert.match(page, /stroke-width="1" marker-end="url\(#arrowhead\)" marker-start="url\(#arrowhead-start\)"/);
+  assert.match(page, /stroke-width="2" marker-end="url\(#arrowhead\)" marker-start="url\(#arrowhead-start\)"/);
 });

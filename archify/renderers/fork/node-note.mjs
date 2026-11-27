@@ -4,7 +4,8 @@
 import { esc } from '../shared/utils.mjs';
 
 export function nodeNoteAttr(component) {
-  const note = typeof component?.note === 'string' ? component.note.trim() : '';
+  const text = typeof component?.note === 'string' ? component.note.trim() : '';
+  const note = text === component?.explanation?.trim() ? '' : text;
   return note ? ` data-node-note="${esc(note)}"` : '';
 }
 
@@ -26,7 +27,7 @@ const NOTE_SCRIPT = `(function () {
       var key = id.hidden ? '' : id.textContent;
       var node = key ? document.querySelector('g[data-node-id="' + CSS.escape(key) + '"]') : null;
       var text = node ? node.getAttribute('data-node-note') || '' : '';
-      note.textContent = text;
+      note.textContent = text ? 'Note: ' + text : '';
       note.hidden = !text;
     }
     new MutationObserver(sync).observe(id, { childList: true, characterData: true, subtree: true, attributes: true, attributeFilter: ['hidden'] });

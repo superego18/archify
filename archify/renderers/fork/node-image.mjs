@@ -59,7 +59,7 @@ export function withNodeImage(markup, component, arch = {}) {
   return body
     .split('\n')
     .map((line) => {
-      if (!/<text\b/.test(line) || !/text-anchor="middle"/.test(line)) return line;
+      if (!/<text\b/.test(line) || !/text-anchor="middle"/.test(line) || !/data-node-label|data-detail="(?:context|fine)"/.test(line)) return line;
       const shifted = line.replace(/(\sx=")([\d.-]+)(")/, (match, open, value, close) => `${open}${Number(value) + shift}${close}`);
       if (placed) return shifted;
       placed = true;

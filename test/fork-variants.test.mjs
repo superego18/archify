@@ -119,3 +119,36 @@ test('a variant condition must name an earlier variant', (t) => {
   assert.notEqual(result.status, 0);
   assert.match(result.stdout + result.stderr, /earlier variant/);
 });
+
+test('automatic variants retain each checked node, canvas and rendered scene', (t) => {
+  const input = diagram({ layout: { mode: 'auto' } });
+  input.components.forEach(component => { delete component.pos; delete component.size; });
+  input.components.find(component => component.id === 'apps').label = 'A much wider application';
+  const { result, html } = render(t, input);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  const page = html();
+  const data = JSON.parse(/<script type="application\/json" id="fork-variants-data">(.*?)<\/script>/.exec(page)[1]);
+  for (const [key, layout] of Object.entries(data.layouts)) {
+    assert.deepEqual(Object.keys(layout.nodes).sort(), ['db', key].sort());
+    assert.ok(layout.viewBox.every(Number.isFinite));
+    assert.match(layout.svg, new RegExp('data-node-id="' + key + '"'));
+    assert.doesNotMatch(layout.svg, new RegExp('data-node-id="' + (key === 'ecs' ? 'apps' : 'ecs') + '"'));
+    const expectedConnection = key === 'ecs' ? '0' : '1';
+    assert.match(layout.svg, new RegExp('data-edge-key="' + expectedConnection + '"'));
+  }
+  const primary = page.slice(page.indexOf('<svg'), page.indexOf('</svg>'));
+  assert.match(primary, new RegExp('viewBox="0 0 ' + data.layouts.ecs.viewBox.join(' ') + '"'));
+});
+
+test('a variant with a drilldown keeps its link with its parked node', (t) => {
+  const input = diagram();
+  input.components.find(component => component.id === 'apps').href = 'details.html';
+  const { result, html } = render(t, input);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  const page = html();
+  const primary = page.slice(page.indexOf('<svg'), page.indexOf('</svg>'));
+  assert.doesNotMatch(primary, /data-node-id="apps"/);
+  assert.doesNotMatch(primary, /href="details.html"/);
+  const data = JSON.parse(/<script type="application\/json" id="fork-variants-data">(.*?)<\/script>/.exec(page)[1]);
+  assert.ok(data.pool.some(markup => /data-node-id="apps"/.test(markup) && /href="details.html"/.test(markup)));
+});

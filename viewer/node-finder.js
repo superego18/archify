@@ -98,8 +98,12 @@
       }
 
       function availableItems() {
-        if (!context.allowedIds) return items.slice();
-        return items.filter(function (item) { return context.allowedIds.indexOf(item.id) !== -1; });
+        var live = window.__archifyVariants ? items.filter(function (item) {
+          return !!svg.querySelector('[data-node-id="' + CSS.escape(item.id) + '"]');
+        }) : items;
+        if (window.__archifyVariants) live.forEach(function (item) { item.links = connectionsFor(item.id); });
+        if (!context.allowedIds) return live.slice();
+        return live.filter(function (item) { return context.allowedIds.indexOf(item.id) !== -1; });
       }
 
       function applyContext() {
@@ -113,10 +117,14 @@
       function select(id) {
         var item = items.find(function (candidate) { return candidate.id === id; });
         if (!item) return false;
-        var routeSelection = context.kind === 'route-source' || context.kind === 'route-target';
-        if (routeSelection) {
-          if (!Archify.routeProbe || typeof Archify.routeProbe.choose !== 'function' || !Archify.routeProbe.choose(id)) return false;
-          if (Archify.routeProbe.active() === 'target' && Archify.view && typeof Archify.view.reveal === 'function') {
+        if (window.__archifyVariants && !svg.querySelector('[data-node-id="' + CSS.escape(id) + '"]')) return false;
+        // The Node Index also calls select() while the Finder is closed.
+        // Only the live Route phase determines whether this picks an endpoint.
+        var routeProbe = Archify.routeProbe;
+        var routeMode = routeProbe && routeProbe.active();
+        if (routeMode === 'source' || routeMode === 'target') {
+          if (!routeProbe.choose(id)) return false;
+          if (routeProbe.active() === 'target' && Archify.view && typeof Archify.view.reveal === 'function') {
             Archify.view.reveal([id], { includeNeighbors: true, reason: 'route-pick' });
           }
           close({ restoreFocus: false });
@@ -217,6 +225,8 @@
       closeBtn.addEventListener('click', function () { close(); });
       input.addEventListener('input', function () { render(input.value); });
       input.addEventListener('keydown', function (event) {
+        if (event.isComposing || event.keyCode === 229) return;
+        if (event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return;
         var buttons = resultButtons();
         if (event.key === 'ArrowDown' && buttons.length) {
           event.preventDefault();
@@ -227,6 +237,8 @@
         }
       });
       results.addEventListener('keydown', function (event) {
+        if (event.isComposing || event.keyCode === 229) return;
+        if (event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return;
         var buttons = resultButtons();
         var index = buttons.indexOf(document.activeElement);
         if (index < 0 || !buttons.length) return;
@@ -241,6 +253,7 @@
         }
       });
       panel.addEventListener('keydown', function (event) {
+        if (event.isComposing || event.keyCode === 229) return;
         if (event.key !== 'Escape') return;
         event.preventDefault();
         event.stopPropagation();
@@ -251,7 +264,7 @@
       });
 
       render('');
-      return {
+      var api = {
         open: open,
         close: close,
         toggle: toggle,
@@ -260,4 +273,6 @@
         context: function () { return context.kind; },
         count: items.length
       };
+      if (window.__archifyVariants) api.refresh = function () { render(input.value); };
+      return api;
     })();

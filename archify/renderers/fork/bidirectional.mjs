@@ -21,3 +21,19 @@ export function bidirectionalMarkerDefinitions(connections) {
 export function bidirectionalEdgeAttrs(conn, marker) {
   return conn?.bidirectional === true ? ` marker-start="url(#${marker}${START_SUFFIX})" data-edge-bidirectional="true"` : '';
 }
+
+// Mirror the exact marker selected by upstream, including bounded widths and
+// change-review tones. Dynamic ids must not reference the old fixed markers.
+export function bidirectionalMarkerFor(conn, marker, definitions, { scale, tone, bounded = false }) {
+  if (conn?.bidirectional !== true) return;
+  const id = `${marker}${START_SUFFIX}`;
+  if (definitions.some(definition => definition.includes(`id="${id}"`))) return;
+  // Shared upstream markers inherit each edge's stroke width. Only the
+  // edge-specific bounded marker bakes its measured scale into SVG units.
+  const units = bounded ? 'userSpaceOnUse' : 'strokeWidth';
+  const markerScale = bounded ? scale : 1;
+  definitions.push(`
+          <marker id="${id}" markerUnits="${units}" viewBox="0 0 10 7" markerWidth="${10 * markerScale}" markerHeight="${7 * markerScale}" refX="9" refY="3.5" orient="auto-start-reverse">
+            <polygon points="0 0, 10 3.5, 0 7" class="m-${tone}" />
+          </marker>`);
+}

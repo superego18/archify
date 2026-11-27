@@ -2,17 +2,17 @@
   "schemaVersion": 1,
   "skillId": "archify",
   "channel": "stable",
-  "version": "3.0.1",
-  "publishedAt": "2026-09-28T15:16:27Z",
+  "version": "3.3.2",
+  "publishedAt": "2026-11-25T15:56:14Z",
   "source": {
     "repository": "https://github.com/tt-a1i/archify",
-    "ref": "v3.0.1",
-    "treeSha": "7dcd73a73672d5da4f85d4c612017b478547303b"
+    "ref": "v3.3.2",
+    "treeSha": "e91df37318f9adec8b39150a2738beb4cd22bad5"
   },
   "artifact": {
-    "sha256": "b0b23bd28db314f04ca8ab9620fe20f8c1ac6474a3546bd8fe4679508aa1b7f5"
+    "sha256": "932d915f83fdbf44796cc6b20b085455a763491306e1b8dee92047e11dddc0ea"
   },
-  "summary": "Makes verified stable update reminders part of normal diagram delivery, with repeat notices and explicit snooze or ignore controls.",
-  "releaseNotes": "https://github.com/tt-a1i/archify/releases/tag/v3.0.1",
+  "summary": "Includes archify-pr in default installs, adds offline in-page update notices with Agent prompts, speeds slow update checks, and polishes PR diagrams.",
+  "releaseNotes": "https://github.com/tt-a1i/archify/releases/tag/v3.3.2",
   "severity": "normal"
 }

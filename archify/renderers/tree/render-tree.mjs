@@ -12,8 +12,10 @@ import {
   writeDiagram,
 } from '../shared/cli.mjs';
 import { throwDiagnosticProblems } from '../shared/diagnostics.mjs';
+import { legendFootprint, renderLegend as renderResolvedLegend } from '../shared/legend.mjs';
 import { nodeTextFit } from '../shared/text-fit.mjs';
 import { translateMessage as i18nText } from '../shared/i18n.mjs';
+import { changeEdgeAttrs, changeLegendEntries, changeNodeAttrs, changeReviewFor, isChangeMarked, nodeChangeBadgePos, renderChangeBadge, renderChangeLegendSwatch } from '../shared/change-marks.mjs';
 import { asArray, roundedPath, routePointsValue } from '../shared/geometry.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -28,6 +30,7 @@ const { diagram: tree, template, outPath, sourceEvidence } = loadDiagram({
 const locale = tree.meta.locale;
 const direction = tree.layout?.direction === 'right' ? 'right' : 'down';
 const down = direction === 'down';
+const authoredCanvas = Array.isArray(tree.meta?.viewBox);
 
 const layout = {
   margin: 32,
@@ -45,7 +48,7 @@ const layout = {
   sublabelFont: 11,
   sublabelLine: 14,
   rootLabelFont: 14.5,
-  toggleR: 9,
+  toggleR: 7.5,
 };
 
 // ---- Structure -----------------------------------------------------------------
@@ -195,11 +198,19 @@ const measured = new Map(asArray(tree.nodes).map((node) => {
   const isRoot = node.id === authoredRoot.id;
   const labelFont = isRoot ? layout.rootLabelFont : layout.labelFont;
   const labelAdvance = labelFont * ADVANCE * 1.06;
+  const stacked = stackOf.has(node.id);
+  // Verified source badges occupy the top-right 18px of a card. Give sourced
+  // nodes a separate header so centred and wrapped labels never sit under it;
+  // diagrams without sources retain their existing geometry.
+  const evidenceHeader = sourceEvidence?.nodes?.[node.id]?.length ? 18 : 0;
+  const changeMinW = isChangeMarked(node) && down && node.parent !== undefined && !stacked
+    ? (evidenceHeader ? 136 : 112)
+    : 0;
   // Text wraps between words, never inside one: the longest single word may
   // widen a node past nodeMaxW (up to half again), and only a word longer
   // than that is split.
   const longestWord = Math.max(...String(node.label).split(/\s+/).map((word) => textUnits(word) * labelAdvance));
-  const floor = Math.max(layout.nodeW, Math.ceil(longestWord + layout.padX * 2 + 2));
+  const floor = Math.max(layout.nodeW, changeMinW, Math.ceil(longestWord + layout.padX * 2 + 2));
   const cap = Math.ceil(Math.min(layout.nodeMaxW * 1.5, Math.max(floor, layout.nodeMaxW)));
   const linesAt = (width) => ({
     label: wrapText(node.label, labelFont * 1.06, width - layout.padX * 2),
@@ -207,7 +218,6 @@ const measured = new Map(asArray(tree.nodes).map((node) => {
   });
   const natural = Math.ceil(Math.max(textUnits(node.label) * labelAdvance, node.sublabel ? textUnits(node.sublabel) * layout.sublabelFont * ADVANCE : 0) + layout.padX * 2 + 2);
   // A stacked list shares one width anyway, so its entries are not balanced.
-  const stacked = stackOf.has(node.id);
   let width = Math.min(cap, Math.max(floor, natural));
   const target = linesAt(width);
   for (let candidate = floor; !stacked && candidate < width; candidate += 4) {
@@ -219,10 +229,6 @@ const measured = new Map(asArray(tree.nodes).map((node) => {
   }
   const { label: labelLines, sublabel: sublabelLines } = linesAt(width);
   const contentHeight = labelLines.length * layout.labelLine + (sublabelLines.length ? 4 + sublabelLines.length * layout.sublabelLine : 0);
-  // Verified source badges occupy the top-right 18px of a card. Give sourced
-  // nodes a separate header so centred and wrapped labels never sit under it;
-  // diagrams without sources retain their existing geometry.
-  const evidenceHeader = sourceEvidence?.nodes?.[node.id]?.length ? 18 : 0;
   return [node.id, { ...node, isRoot, labelFont, labelLines, sublabelLines, width, height: Math.ceil(layout.padY * 2 + evidenceHeader + contentHeight), contentHeight, evidenceHeader, depth: depthOf.get(node.id), stacked }];
 }));
 
@@ -236,16 +242,14 @@ for (const group of new Set(stackOf.values())) {
 
 // ---- Layout --------------------------------------------------------------------
 // Every generation shares one band (a row going down, a column going right),
-// sized by its largest node, so siblings and cousins line up. Along the other
-// axis each subtree owns a contiguous span: leaves are laid out in order and a
-// parent is centred over its children. A stacked run hangs from its parent's
-// band and owns its own span, so it never meets a cousin. Positions never
+// sized by its largest node, so siblings and cousins line up. Positions never
 // depend on collapse state, so expanding or collapsing a branch leaves every
 // visible node where the reader last saw it.
 const breadthSize = (node) => (down ? node.width : node.height);
 const depthSize = (node) => (down ? node.height : node.width);
 const breadthGap = down ? layout.gapX : layout.gapY;
 const depthGap = down ? layout.gapY : layout.gapX;
+const CENTER_SNAP = 24;
 
 const maxDepth = Math.max(...[...measured.values()].map((node) => node.depth));
 const bandSize = Array.from({ length: maxDepth + 1 }, () => 0);
@@ -264,13 +268,57 @@ for (const [id, node] of measured) {
   measured.set(id, down ? { ...node, height: bandSize[node.depth] } : { ...node, width: bandSize[node.depth] });
 }
 
+// The full span reserves space for stacked lists that extend across depths.
+// Authored canvases also retain this placement and their existing margins.
+const compactRows = down && !stackOf.size && !authoredCanvas;
 const groupSpan = (group) => (group.stack ? group.indent + group.width : span.get(group.single));
 const groupsSpan = (groups) => groups.reduce((sum, group, index) => sum + groupSpan(group) + (index ? breadthGap : 0), 0);
 const span = new Map();
-(function measureSpan(id) {
+function measureSpan(id) {
   for (const child of childrenOf.get(id)) measureSpan(child);
   span.set(id, Math.max(breadthSize(measured.get(id)), groupsSpan(groupsOf.get(id))));
-}(authoredRoot.id));
+}
+
+// For a downward tree without stacked lists, adjacent subtrees can
+// share horizontal space at different depths. Preserve declaration order in
+// every shared row and reserve each row's full span between its outer nodes.
+const rowCenter = new Map();
+function measureRows(id) {
+  const children = groupsOf.get(id);
+  const rows = [];
+  const childCenters = [];
+  for (const group of children) {
+    const child = measureRows(group.single);
+    let offset = rows.length ? rows[0][1] + breadthGap - child.rows[0][0] : 0;
+    for (let row = 1; row < Math.min(rows.length, child.rows.length); row++) {
+      offset = Math.max(offset, rows[row][1] + breadthGap - child.rows[row][0]);
+    }
+    group.offset = offset;
+    childCenters.push(offset + child.center);
+    child.rows.forEach(([left, right], row) => {
+      const other = rows[row];
+      rows[row] = other ? [other[0], right + offset] : [left + offset, right + offset];
+    });
+  }
+  const half = breadthSize(measured.get(id)) / 2;
+  const midpoint = childCenters.length ? (childCenters[0] + childCenters.at(-1)) / 2 : half;
+  // Align with a near-centred child to keep its stem straight.
+  const center = childCenters.slice(1, -1).find((child) => Math.abs(child - midpoint) < CENTER_SNAP) ?? midpoint;
+  rows.unshift([center - half, center + half]);
+  const left = Math.min(...rows.map(([start]) => start));
+  for (const group of children) group.offset -= left;
+  const result = { center: center - left, rows: rows.map(([start, end]) => [start - left, end - left]) };
+  rowCenter.set(id, result.center);
+  return result;
+}
+if (compactRows) measureRows(authoredRoot.id);
+else measureSpan(authoredRoot.id);
+
+// A tall rightward tree reads as an outline. Starting each branch at its
+// first child keeps the root and first path near the start of page scroll.
+const rightWidth = bandStart.at(-1) + bandSize.at(-1) + layout.margin + layout.toggleR + 4;
+const topAligned = !down && !authoredCanvas
+  && layout.top + span.get(authoredRoot.id) + layout.margin > rightWidth;
 
 const placed = new Map();
 // Where a group meets its parent's crossbar: a single child at its centre, a
@@ -279,6 +327,12 @@ const attachOf = (group) => (group.stack ? group.spine : centerOf(group.single))
 (function place(id, start) {
   const node = measured.get(id);
   const groups = groupsOf.get(id);
+  if (compactRows) {
+    for (const group of groups) place(group.single, start + group.offset);
+    const x = start + rowCenter.get(id) - node.width / 2;
+    placed.set(id, { ...node, x: Math.round(x), y: Math.round(bandStart[node.depth]), toggleAt: null });
+    return;
+  }
   // A parent whose only children are one stacked run sits at the run's left
   // edge, with the spine dropping straight out of it.
   const onlyStack = groups.length === 1 && groups[0].stack;
@@ -300,8 +354,11 @@ const attachOf = (group) => (group.stack ? group.spine : centerOf(group.single))
   // stem; the parent sits exactly over it instead.
   const half = breadthSize(node) / 2;
   const middle = groups.slice(1, -1).map(attachOf)
-    .find((attach) => Math.abs(attach - center) < 24 && attach - half >= start && attach + half <= start + span.get(id));
+    .find((attach) => Math.abs(attach - center) < CENTER_SNAP && attach - half >= start && attach + half <= start + span.get(id));
   if (middle !== undefined) center = middle;
+  if (topAligned && groups.length) {
+    center = Math.max(start + half, Math.min(start + span.get(id) - half, attachOf(groups[0])));
+  }
   const breadth = onlyStack ? start : center - breadthSize(node) / 2;
   // A row going down centres each node in its band; a column going right
   // left-aligns them so every link into the column has the same stub.
@@ -316,10 +373,6 @@ function centerOf(id) {
 }
 
 const all = asArray(tree.nodes).map((node) => placed.get(node.id));
-const viewBox = Array.isArray(tree.meta?.viewBox) ? tree.meta.viewBox : [
-  Math.max(320, Math.ceil(Math.max(...all.map((node) => node.x + node.width)) + layout.margin + (down ? 0 : layout.toggleR + 4))),
-  Math.max(240, Math.ceil(Math.max(...all.map((node) => node.y + node.height)) + layout.margin + (down ? layout.toggleR + 4 : 0))),
-];
 
 // ---- Edges ---------------------------------------------------------------------
 // One elbow per parent-child link: out of the parent's toggle side, across at
@@ -363,8 +416,21 @@ const edges = all.filter((node) => node.parent !== undefined).map((node, index) 
   from: node.parent,
   to: node.id,
   index,
+  ...(node.change === 'added' || node.change === 'removed' ? { change: node.change } : {}),
   points: edgePoints(placed.get(node.parent), node),
 }));
+
+const changeReview = changeReviewFor({ nodes: all, edges });
+const legendEntries = changeLegendEntries(changeReview, tree.meta?.legend, locale);
+const autoWidth = Math.max(320, Math.ceil(Math.max(...all.map((node) => node.x + node.width)) + layout.margin + (down ? 0 : layout.toggleR + 4)));
+const contentBottom = Math.ceil(Math.max(...all.map((node) => node.y + node.height)) + (down ? layout.toggleR + 4 : 0));
+const legendFoot = legendEntries.length
+  ? legendFootprint(legendEntries, { width: Math.max(1, (authoredCanvas ? tree.meta.viewBox[0] : autoWidth) - layout.margin * 2), fontSize: 11 })
+  : null;
+const viewBox = authoredCanvas ? tree.meta.viewBox : [
+  autoWidth,
+  Math.max(240, Math.ceil(contentBottom + layout.margin + (legendFoot ? 34 + legendFoot.extraHeight : 0))),
+];
 
 function ancestorsOf(id) {
   const chain = [];
@@ -379,7 +445,7 @@ function descendantCount(id) {
 // ---- Canvas checks -------------------------------------------------------------
 {
   const problems = [];
-  if (Array.isArray(tree.meta?.viewBox)) {
+  if (authoredCanvas) {
     for (const node of all) {
       if (node.x + node.width + layout.margin / 2 > viewBox[0] || node.y + node.height + layout.margin / 2 > viewBox[1]) {
         problems.push(`Node "${node.id}" lies outside the authored meta.viewBox ${viewBox.join('x')} — remove meta.viewBox or enlarge it.`);
@@ -391,6 +457,7 @@ function descendantCount(id) {
 
 function buildLayoutReport() {
   return {
+    ok: true,
     diagram_type: 'tree',
     direction,
     viewBox,
@@ -405,14 +472,29 @@ function treeAttrs(id) {
   return ancestors.length ? ` data-tree-ancestors="${esc(ancestors.join(' '))}"` : '';
 }
 
+// Each top-level branch owns one hue that its whole subtree inherits, so a
+// reader can tell which capability a deep leaf belongs to without tracing
+// lines. Hue is paint only: role (root, branch, leaf) stays in the passport.
+const SUBTREE_HUES = ['backend', 'database', 'cloud', 'frontend', 'messagebus', 'external'];
+const hueOf = new Map();
+childrenOf.get(authoredRoot.id).forEach((id, index) => {
+  const hue = SUBTREE_HUES[index % SUBTREE_HUES.length];
+  (function paint(current) {
+    hueOf.set(current, hue);
+    for (const child of childrenOf.get(current)) paint(child);
+  }(id));
+});
+const hueClass = (id) => (hueOf.has(id) ? `tree-hue-${hueOf.get(id)}` : 'tree-hue-root');
+
 function renderNode(node) {
   const leaf = !childrenOf.get(node.id).length;
   const tone = node.isRoot ? 'frontend' : leaf ? 'external' : 'backend';
+  const role = node.isRoot ? 'tree-root' : leaf ? 'tree-leaf' : 'tree-branch';
   const context = i18nText(locale, node.isRoot ? 'node.context.tree.root' : childrenOf.get(node.id).length ? 'node.context.tree.branch' : 'node.context.tree.leaf');
   const passport = { kind: tone, sublabel: node.sublabel, context };
   // A stacked list reads left-aligned, like a directory listing; a node in a
   // row is centred under its link.
-  const cx = node.stacked ? node.x + layout.padX : node.x + node.width / 2;
+  const cx = node.stacked ? node.x + layout.padX + 2 : node.x + node.width / 2;
   const anchor = node.stacked ? 'start' : 'middle';
   let y = node.y + node.evidenceHeader + (node.height - node.evidenceHeader - node.contentHeight) / 2;
   const label = node.labelLines.map((line) => {
@@ -427,16 +509,26 @@ function renderNode(node) {
   // A collapsed branch shows a stacked card behind it, so the hidden subtree
   // stays visible as "there is more here" even before the badge is read.
   const stack = childrenOf.get(node.id).length
-    ? `<rect data-tree-stack="" x="${node.x + 5}" y="${node.y + 5}" width="${node.width}" height="${node.height}" rx="8" class="tree-stack-${tone}" stroke-width="1.2"/>`
+    ? `<rect data-tree-stack="" x="${node.x + 5}" y="${node.y + 5}" width="${node.width}" height="${node.height}" rx="10" class="tree-stack-${tone}" stroke-width="1.2"/>`
     : '';
-  return `        <g ${focusNodeAttrs(node.id, node.label, passport, locale)} data-tree-depth="${node.depth}"${treeAttrs(node.id)}>
+  // A listed entry carries its subtree hue as a spine; every other node shows
+  // it where its link lands, as a socket on the edge it is entered from.
+  const accent = leaf && node.stacked
+    ? `<path class="tree-accent" d="M ${node.x + 4.5} ${node.y + 9} V ${node.y + node.height - 9}" stroke-width="3" stroke-linecap="round" fill="none"/>`
+    : '';
+  const [sx, sy] = node.stacked || !down ? [node.x, node.y + node.height / 2] : [node.x + node.width / 2, node.y];
+  const socket = node.isRoot ? '' : `<circle cx="${sx}" cy="${sy}" r="2.6" class="tree-socket" stroke-width="1.4"/>`;
+  const changeBadge = renderChangeBadge(node, nodeChangeBadgePos(node, { rx: 10, rightInset: node.evidenceHeader ? 30 : 0 }));
+  return `        <g ${focusNodeAttrs(node.id, node.label, passport, locale)}${changeNodeAttrs(changeReview, node)} data-tree-depth="${node.depth}"${treeAttrs(node.id)} class="${hueClass(node.id)}">
           ${focusNodeTitle(node.label, passport)}
           ${stack}
-          <rect x="${node.x}" y="${node.y}" width="${node.width}" height="${node.height}" rx="8" class="c-mask"/>
-          <rect x="${node.x}" y="${node.y}" width="${node.width}" height="${node.height}" rx="8" class="c-${tone}${leaf ? ' tree-leaf' : ''}"${animateAttr(tree.meta, 'node', node.depth)} stroke-width="${node.isRoot ? 1.8 : 1.3}"/>
-          <text data-node-label="" x="${cx}" class="t-primary" font-size="${node.labelFont}" font-weight="${node.isRoot ? 750 : leaf ? 600 : 700}" text-anchor="${anchor}">${label}</text>
-          ${sublabel ? `<text data-detail="context" x="${cx}" class="t-muted" font-size="${layout.sublabelFont}" text-anchor="${anchor}">${sublabel}</text>` : ''}
-        </g>`;
+          <rect x="${node.x}" y="${node.y}" width="${node.width}" height="${node.height}" rx="10" class="c-mask"/>
+          <rect x="${node.x}" y="${node.y}" width="${node.width}" height="${node.height}" rx="10" class="c-${tone} ${role}"${animateAttr(tree.meta, 'node', node.depth)} stroke-width="${node.isRoot ? 0 : leaf ? 1 : 1.2}"/>
+          ${accent}
+          ${socket}
+          <text data-node-label="" x="${cx}" class="t-primary tree-label" font-size="${node.labelFont}" font-weight="${node.isRoot ? 750 : leaf ? 560 : 700}" text-anchor="${anchor}">${label}</text>
+          ${sublabel ? `<text data-detail="context" x="${cx}" class="t-muted tree-sublabel" font-size="${layout.sublabelFont}" text-anchor="${anchor}">${sublabel}</text>` : ''}${changeBadge ? `\n          ${changeBadge}` : ''}
+        </g>`.replace(/[ \t]+$/gm, '');
 }
 
 // The toggle is a separate control after its node, not nested inside it, so a
@@ -449,50 +541,83 @@ function renderToggle(node) {
   const collapse = i18nText(locale, 'tree.toggle.collapse', { label: node.label, count: hidden });
   const expand = i18nText(locale, 'tree.toggle.expand', { label: node.label, count: hidden });
   const r = layout.toggleR;
-  return `        <g data-tree-toggle="${esc(node.id)}" data-tree-count="${hidden}"${treeAttrs(node.id)}${node.collapsed ? ' data-tree-initially-collapsed=""' : ''} data-tree-label-collapse="${esc(collapse)}" data-tree-label-expand="${esc(expand)}" role="button" tabindex="0" aria-expanded="true" aria-label="${esc(collapse)}">
-          <circle cx="${cx}" cy="${cy}" r="${r + 6}" class="tree-toggle-hit"/>
-          <circle cx="${cx}" cy="${cy}" r="${r}" class="tree-toggle-disc" stroke-width="1.4"/>
-          <path class="tree-toggle-glyph" d="M ${cx - 4} ${cy} H ${cx + 4}" stroke-width="1.6" stroke-linecap="round"/>
-          <path class="tree-toggle-glyph tree-toggle-plus" d="M ${cx} ${cy - 4} V ${cy + 4}" stroke-width="1.6" stroke-linecap="round"/>
+  const arm = r * 0.42;
+  return `        <g data-tree-toggle="${esc(node.id)}" data-tree-count="${hidden}"${treeAttrs(node.id)}${node.collapsed ? ' data-tree-initially-collapsed=""' : ''} data-tree-label-collapse="${esc(collapse)}" data-tree-label-expand="${esc(expand)}" role="button" tabindex="0" aria-expanded="true" aria-label="${esc(collapse)}" class="${hueClass(node.id)}">
+          <circle cx="${cx}" cy="${cy}" r="${r + 7}" class="tree-toggle-hit"/>
+          <circle cx="${cx}" cy="${cy}" r="${r}" class="tree-toggle-disc" stroke-width="1.2"/>
+          <path class="tree-toggle-glyph" d="M ${cx - arm} ${cy} H ${cx + arm}" stroke-width="1.5" stroke-linecap="round"/>
+          <path class="tree-toggle-glyph tree-toggle-plus" d="M ${cx} ${cy - arm} V ${cy + arm}" stroke-width="1.5" stroke-linecap="round"/>
           <g class="tree-toggle-count">
             <rect x="${cx + r + 3}" y="${cy - 7.5}" width="${String(hidden).length * 6.2 + 11}" height="15" rx="7.5" class="tree-count-pill"/>
             <text x="${cx + r + 3 + (String(hidden).length * 6.2 + 11) / 2}" y="${cy + 3.6}" class="t-primary" font-size="10" font-weight="700" text-anchor="middle">${hidden}</text>
           </g>
-        </g>`;
+        </g>`.replace(/[ \t]+$/gm, '');
 }
 
 function renderEdge(edge) {
-  return `        <path ${focusEdgeAttrs(edge.from, edge.to, undefined, edge.index)}${treeAttrs(edge.to)} data-composition-points="${routePointsValue(edge.points)}" d="${roundedPath(edge.points, 8)}" class="a-default tree-edge"${animateAttr(tree.meta, 'edge', placed.get(edge.to).depth)} stroke-width="1.5"/>`;
+  // Links out of the root share one trunk, so they stay neutral; inside a
+  // subtree every link shares its branch's hue.
+  const hued = edge.from !== authoredRoot.id;
+  const d = roundedPath(edge.points, 10);
+  return `        <path ${focusEdgeAttrs(edge.from, edge.to, undefined, edge.index)}${changeEdgeAttrs(changeReview, edge)}${treeAttrs(edge.to)} data-composition-points="${routePointsValue(edge.points)}" d="${d}" class="a-default tree-edge${hued ? ` tree-edge-hued ${hueClass(edge.to)}` : ' tree-edge-trunk'}"${animateAttr(tree.meta, 'edge', placed.get(edge.to).depth)} stroke-width="${hued ? 1.5 : 1.8}"/>`;
 }
 
 function renderSvg() {
-  const readerFit = tree.meta?.viewBox ? '' : ' data-reader-fit="intrinsic-height" data-reader-min-text="7.5"';
+  const readerFit = authoredCanvas ? '' : ' data-reader-fit="intrinsic-height" data-reader-min-text="10"';
   const expandAll = esc(i18nText(locale, 'tree.expandAll'));
   return `      <svg viewBox="0 0 ${viewBox[0]} ${viewBox[1]}" ${svgRootAttrs(tree.meta)} data-tree-ui="" data-tree-direction="${direction}"${readerFit}>
 ${svgAccessibleText(tree.meta, 'tree')}
 ${renderDefinitions()}
         <style>
+${['root', ...SUBTREE_HUES].map((hue) => hue === 'root'
+    ? '          svg[data-tree-ui] .tree-hue-root { --tree-hue: var(--text-muted); --tree-wash: transparent; }'
+    : `          svg[data-tree-ui] .tree-hue-${hue} { --tree-hue: var(--${hue}-stroke); --tree-wash: var(--${hue}-fill); }`).join('\n')}
           svg[data-tree-ui] .tree-edge { stroke-linejoin: round; stroke-linecap: round; }
-          svg[data-tree-ui] .tree-leaf { fill: var(--mask); stroke: var(--lane-stroke); }
-          svg[data-tree-ui] [data-tree-stack] { display: none; fill: var(--mask); }
-          svg[data-tree-ui] .tree-stack-frontend { stroke: var(--frontend-stroke); }
-          svg[data-tree-ui] .tree-stack-backend { stroke: var(--backend-stroke); }
+          svg[data-tree-ui] .tree-edge-trunk { stroke: color-mix(in srgb, var(--text) 18%, var(--arrow)); }
+          svg[data-tree-ui] .tree-edge-hued { stroke: color-mix(in srgb, var(--tree-hue) 42%, var(--arrow)); }
+          svg[data-tree-ui] .tree-root { fill: var(--text); stroke: none; }
+          svg[data-tree-ui] [data-tree-depth="0"] .tree-label { fill: var(--mask); }
+          svg[data-tree-ui] [data-tree-depth="0"] .tree-sublabel { fill: var(--mask); opacity: 0.68; }
+          svg[data-tree-ui] .tree-branch { fill: var(--tree-wash); stroke: color-mix(in srgb, var(--tree-hue) 48%, var(--lane-stroke)); }
+          svg[data-tree-ui] .tree-leaf { fill: var(--mask); stroke: color-mix(in srgb, var(--tree-hue) 22%, var(--lane-stroke)); }
+          svg[data-tree-ui] .tree-socket { fill: var(--mask); stroke: var(--tree-hue); pointer-events: none; }
+          svg[data-tree-ui] .tree-accent { stroke: var(--tree-hue); pointer-events: none; }
+          svg[data-tree-ui] [data-tree-stack] { display: none; fill: var(--mask); stroke: color-mix(in srgb, var(--tree-hue) 70%, var(--lane-stroke)); }
           svg[data-tree-ui] [data-tree-collapsed] [data-tree-stack] { display: inline; }
           svg[data-tree-ui] [data-tree-hidden] { display: none; }
           svg[data-tree-ui] .tree-toggle-hit { fill: transparent; }
-          svg[data-tree-ui] .tree-toggle-disc { fill: var(--mask); stroke: var(--arrow); }
-          svg[data-tree-ui] .tree-toggle-glyph { stroke: var(--text); fill: none; }
+          svg[data-tree-ui] .tree-toggle-disc { fill: var(--mask); stroke: color-mix(in srgb, var(--tree-hue) 55%, var(--lane-stroke)); transition: stroke 0.15s ease, fill 0.15s ease; }
+          svg[data-tree-ui] .tree-toggle-glyph { stroke: var(--text-muted); fill: none; transition: stroke 0.15s ease; }
           svg[data-tree-ui] .tree-toggle-count { display: none; }
-          svg[data-tree-ui] .tree-count-pill { fill: var(--mask); stroke: var(--arrow); stroke-width: 1; }
+          svg[data-tree-ui] .tree-count-pill { fill: var(--tree-hue); stroke: none; }
+          svg[data-tree-ui] .tree-toggle-count text { fill: var(--mask); }
           svg[data-tree-ui] [data-tree-toggle] { cursor: pointer; outline: none; }
           svg[data-tree-ui] [data-tree-toggle][aria-expanded="true"] .tree-toggle-plus { display: none; }
           svg[data-tree-ui] [data-tree-toggle][aria-expanded="false"] .tree-toggle-count { display: inline; }
+          svg[data-tree-ui] [data-tree-toggle][aria-expanded="false"] .tree-toggle-disc { fill: var(--tree-hue); stroke: var(--tree-hue); }
+          svg[data-tree-ui] [data-tree-toggle][aria-expanded="false"] .tree-toggle-glyph { stroke: var(--mask); }
           svg[data-tree-ui] [data-tree-toggle]:hover .tree-toggle-disc,
-          svg[data-tree-ui] [data-tree-toggle]:focus-visible .tree-toggle-disc { stroke: var(--arrow-emphasis); stroke-width: 2.4; }
+          svg[data-tree-ui] [data-tree-toggle]:focus-visible .tree-toggle-disc { stroke: var(--tree-hue); stroke-width: 2; }
+          svg[data-tree-ui] [data-tree-toggle]:hover .tree-toggle-glyph,
+          svg[data-tree-ui] [data-tree-toggle]:focus-visible .tree-toggle-glyph { stroke: var(--text); }
           svg[data-tree-ui] [data-tree-expand-all] { cursor: pointer; outline: none; }
           svg[data-tree-ui] [data-tree-expand-all] rect { fill: var(--mask); stroke: var(--lane-stroke); }
           svg[data-tree-ui] [data-tree-expand-all]:is(:hover, :focus-visible) rect { stroke: var(--arrow-emphasis); stroke-width: 2; }
-          svg[data-tree-ui]:not([data-tree-any-collapsed]) [data-tree-expand-all] { display: none; }
+          svg[data-tree-ui]:not([data-tree-any-collapsed]) [data-tree-expand-all] { display: none; }${changeReview.active ? `
+          svg[data-tree-ui] [class*="tree-hue-"] { --tree-hue: var(--text-dim); --tree-wash: color-mix(in srgb, var(--text-dim) 6%, transparent); }
+          svg[data-tree-ui] [data-node-id][data-change="added"] { --tree-hue: var(--backend-stroke); --tree-wash: color-mix(in srgb, var(--backend-stroke) 11%, var(--mask)); }
+          svg[data-tree-ui] [data-node-id][data-change="modified"] { --tree-hue: var(--cloud-stroke); --tree-wash: color-mix(in srgb, var(--cloud-stroke) 12%, var(--mask)); }
+          svg[data-tree-ui] [data-node-id][data-change="removed"] { --tree-hue: var(--security-stroke); --tree-wash: color-mix(in srgb, var(--security-stroke) 7%, var(--mask)); }
+          svg[data-tree-ui] [data-node-id][data-change] > :is(.tree-root, .tree-branch, .tree-leaf) { fill: var(--tree-wash); }
+          svg[data-tree-ui] [data-tree-depth="0"][data-change] .tree-label { fill: var(--text); }
+          svg[data-tree-ui] [data-tree-depth="0"][data-change] .tree-sublabel { fill: var(--text-muted); opacity: 1; }
+          svg[data-tree-ui] [data-node-id][data-change="added"] > :is(.tree-root, .tree-branch, .tree-leaf) { stroke: var(--backend-stroke); stroke-width: 1.75; }
+          svg[data-tree-ui] [data-node-id][data-change="modified"] > :is(.tree-root, .tree-branch, .tree-leaf) { stroke: var(--cloud-stroke); stroke-width: 1.75; }
+          svg[data-tree-ui] [data-node-id][data-change="removed"] > :is(.tree-root, .tree-branch, .tree-leaf) { stroke: var(--security-stroke); stroke-width: 1.6; stroke-dasharray: 0.1,3.4; stroke-linecap: round; }
+          svg[data-tree-ui] path.tree-edge[data-edge-from][data-change="added"] { stroke: var(--backend-stroke); stroke-width: 1.75; }
+          svg[data-tree-ui] path.tree-edge[data-edge-from][data-change="modified"] { stroke: var(--cloud-stroke); stroke-width: 1.75; }
+          svg[data-tree-ui] path.tree-edge[data-edge-from][data-change="removed"] { stroke: var(--security-stroke); stroke-width: 1.6; stroke-dasharray: 0.1,3.4; stroke-linecap: round; }` : ''}
+          svg[data-tree-ui] [data-node-id][data-emphasis] > :is(.tree-root, .tree-branch, .tree-leaf) { stroke-width: 2.4; }
         </style>
 
         <!-- Background Grid -->
@@ -511,20 +636,22 @@ ${all.map(renderToggle).filter(Boolean).join('\n')}
         <g data-tree-expand-all="" role="button" tabindex="0" aria-label="${expandAll}">
           <rect x="${layout.margin}" y="18" width="${Math.ceil(textUnits(expandAll) * 10.5 * ADVANCE + 24)}" height="24" rx="12" stroke-width="1.2"/>
           <text x="${layout.margin + 12}" y="34" class="t-primary" font-size="10.5" font-weight="650">${expandAll}</text>
-        </g>
+        </g>${legendEntries.length ? `\n\n        <!-- Legend -->\n${renderResolvedLegend({ entries: legendEntries, locale, layout: { x: layout.margin, baselineY: viewBox[1] - 16, width: viewBox[0] - layout.margin * 2, fontSize: 11, minTitleY: contentBottom + 8, diagramType: 'tree' }, renderSwatch: renderChangeLegendSwatch })}` : ''}
       </svg>`;
 }
 
 if (layoutJsonMode) {
-  console.log(JSON.stringify(buildLayoutReport(), null, 2));
-  process.exit(0);
+  // No process.exit() here: let the write drain first, since exit would
+  // discard the part of the report still buffered for a pipe.
+  process.stdout.write(`${JSON.stringify(buildLayoutReport(), null, 2)}\n`);
+} else {
+  writeDiagram({
+    outPath,
+    template,
+    diagramType: 'tree',
+    meta: tree.meta,
+    svg: renderSvg(),
+    cards: tree.cards,
+    sourceEvidence,
+  });
 }
-writeDiagram({
-  outPath,
-  template,
-  diagramType: 'tree',
-  meta: tree.meta,
-  svg: renderSvg(),
-  cards: tree.cards,
-  sourceEvidence,
-});
