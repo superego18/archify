@@ -15,25 +15,26 @@
 - 개인 기준·복귀 지점: `3b2bff6131836d0da056b25e8e53aa2452d36a7b`.
 - 원본 기준: `d6b0f71f25a3337ed2fcd09c973cacf67be7baba` (main, v3.3.2 릴리스 계열).
 - 공통 조상: `744d8e10bda445ef1aebbf63d72ceca7445b069b`.
+- 검증 코드 커밋: `e768a22c6c840779578cd717651d129dfb48b3b9` (원본 안정판과 개인 기준을 모두 부모로 보존한 merge commit).
 - 브랜치: `integration/upstream-main-port`; 실제 설치를 연결한 ai-config 서브모듈 체크아웃은 보존한다.
 
 ### 개인 기능 대응
 
 | 기능 | 기존 변경 | 이식 방침 | 검증 근거 | 이식 커밋 | 검증 상태·대상 SHA |
 | --- | --- | --- | --- | --- | --- |
-| Workflow 여백 검토 | 6d54898e | 원본 여백 안내와 함께 보존, 복수 안내 추가 | workflow-spacing 및 복수 안내 회귀 | 통합 코드 커밋(아래 기록 예정) | 관련 회귀 통과; 최종 SHA 기록 예정 |
-| 그래픽 품질 | 61587f0e, 1e3444f1 | 최신 browser-check에 결합, 비기본 조합도 검사 | graphic-quality 및 browser 회귀 | 통합 코드 커밋(아래 기록 예정) | 관련 회귀 통과; 최종 SHA 기록 예정 |
-| 양방향 연결 | a6570a32 | 원본의 동적 marker·크기·변경 표시와 결합 | fork-bidirectional | 통합 코드 커밋(아래 기록 예정) | 관련 회귀 통과; 최종 SHA 기록 예정 |
-| 노드 설명 | 4dc7e6c0 | note·원본 explanation 모두 보존, 동일 문장은 중복 표시 방지 | fork-node-note | 통합 코드 커밋(아래 기록 예정) | 관련 회귀 통과; 최종 SHA 기록 예정 |
-| 경계 설명 | 805eb058 | 클릭·키보드 조작과 구성 선택 호환 유지 | fork-boundary-note | 통합 코드 커밋(아래 기록 예정) | 관련 회귀 통과; 최종 SHA 기록 예정 |
-| Facets | 89a4fa94 | 줄무늬·범례·Passport 유지 | fork-facets | 통합 코드 커밋(아래 기록 예정) | 관련 회귀 통과; 최종 SHA 기록 예정 |
-| Variants | 46e8cef5, 93e0e0de, 886ef4f6, a2be90d7, a55d3038, b7c59024 | 고정 배치 보존, 자동 배치는 조합별 노드·선·경계·캔버스 함께 적용 | fork-variants 및 browser 회귀 | 통합 코드 커밋(아래 기록 예정) | 관련 회귀 통과; 최종 SHA 기록 예정 |
-| 단축키 | a10b1c35, 63c4c334 | opt-out·shadow DOM 입력 보호 유지 | fork-shortcuts | 통합 코드 커밋(아래 기록 예정) | 관련 회귀 통과; 최종 SHA 기록 예정 |
-| 이미지·아이콘 슬롯 | 45fde4ac, af5826c9, 1e3444f1 | 최신 카드·드릴다운·변경 배지와 결합 | fork-node-image | 통합 코드 커밋(아래 기록 예정) | 관련 회귀 통과; 최종 SHA 기록 예정 |
-| 추가 sigils | 249b659d, 6eba5982, 3aeb9f6a, 921087bc, f980cb54, 4a996283 | 개인 glyph·선 굵기·라이선스 유지 | fork-node-image | 통합 코드 커밋(아래 기록 예정) | 관련 회귀 통과; 최종 SHA 기록 예정 |
-| 글자 크기 | 53caba96 | 원본 맞춤 로직과 공통 측정 사용 | fork-text-size | 통합 코드 커밋(아래 기록 예정) | 관련 회귀 통과; 최종 SHA 기록 예정 |
-| 철회한 notation toggle | 474c3817, 5607badc | 철회 상태 유지, 복구하지 않음 | 최종 기능 목록 검토 | 통합 코드 커밋(아래 기록 예정) | 관련 회귀 통과; 최종 SHA 기록 예정 |
-| 병합·배포 생성물 | 3bf7c30f, c6f74b09, adf2c094, ade07768, 3b2bff61 | 역사 보존, 최신 소스에서 생성물 재생성 | generated·ZIP 검사 | 통합 코드 커밋(아래 기록 예정) | 관련 회귀 통과; 최종 SHA 기록 예정 |
+| Workflow 여백 검토 | 6d54898e | 원본 여백 안내와 함께 보존, 복수 안내 추가 | workflow-spacing 및 복수 안내 회귀 | e768a22c | 통과 · e768a22c |
+| 그래픽 품질 | 61587f0e, 1e3444f1 | 최신 browser-check에 결합, 비기본 조합도 검사 | graphic-quality 및 browser 회귀 | e768a22c | 통과 · e768a22c |
+| 양방향 연결 | a6570a32 | 원본의 동적 marker·크기·변경 표시와 결합 | fork-bidirectional | e768a22c | 통과 · e768a22c |
+| 노드 설명 | 4dc7e6c0 | note·원본 explanation 모두 보존, 동일 문장은 중복 표시 방지 | fork-node-note | e768a22c | 통과 · e768a22c |
+| 경계 설명 | 805eb058 | 클릭·키보드 조작과 구성 선택 호환 유지 | fork-boundary-note | e768a22c | 통과 · e768a22c |
+| Facets | 89a4fa94 | 줄무늬·범례·Passport 유지 | fork-facets | e768a22c | 통과 · e768a22c |
+| Variants | 46e8cef5, 93e0e0de, 886ef4f6, a2be90d7, a55d3038, b7c59024 | 고정 배치 보존, 자동 배치는 조합별 노드·선·경계·캔버스 함께 적용 | fork-variants 및 browser 회귀 | e768a22c | 통과 · e768a22c |
+| 단축키 | a10b1c35, 63c4c334 | opt-out·shadow DOM 입력 보호 유지 | fork-shortcuts | e768a22c | 통과 · e768a22c |
+| 이미지·아이콘 슬롯 | 45fde4ac, af5826c9, 1e3444f1 | 최신 카드·드릴다운·변경 배지와 결합 | fork-node-image | e768a22c | 통과 · e768a22c |
+| 추가 sigils | 249b659d, 6eba5982, 3aeb9f6a, 921087bc, f980cb54, 4a996283 | 개인 glyph·선 굵기·라이선스 유지 | fork-node-image | e768a22c | 통과 · e768a22c |
+| 글자 크기 | 53caba96 | 원본 맞춤 로직과 공통 측정 사용 | fork-text-size | e768a22c | 통과 · e768a22c |
+| 철회한 notation toggle | 474c3817, 5607badc | 철회 상태 유지, 복구하지 않음 | 최종 기능 목록 정적 검토 | e768a22c | 철회 유지 확인 · e768a22c |
+| 병합·배포 생성물 | 3bf7c30f, c6f74b09, adf2c094, ade07768, 3b2bff61 | 역사 보존, 최신 소스에서 생성물 재생성 | generated·ZIP 검사 | e768a22c | 통과 · e768a22c |
 
 ### 검증 및 설치
 
@@ -52,7 +53,7 @@
 
 기준 검사: `node --test test/fork-bidirectional.test.mjs test/fork-node-note.test.mjs test/fork-boundary-note.test.mjs test/fork-facets.test.mjs test/fork-variants.test.mjs test/fork-shortcuts.test.mjs test/fork-node-image.test.mjs test/fork-text-size.test.mjs test/workflow-spacing.test.mjs`.
 
-현재 설치는 개인 기준 커밋을 유지한다. 통합 코드 커밋 및 적용 여부는 최종 검사 후 기록한다.
+현재 설치는 개인 기준 커밋을 유지한다. 검증 대상 코드는 위 통합 커밋과 동일하다. 이 문서의 후속 커밋은 SHA·검증 기록만 갱신하며 런타임·생성물을 바꾸지 않는다.
 
 ### 이식 과정의 판단과 회귀
 
