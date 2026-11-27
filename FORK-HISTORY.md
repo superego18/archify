@@ -7,6 +7,16 @@
 - 검증하지 않은 결과를 통과로 기록하지 않는다. 원문 로그는 로컬 증거 폴더에 보관하고 영구 이력에는 검증 명령·요약·대상 SHA를 기록한다.
 - 설치 상태의 기준은 ai-config gitlink와 설치 링크다. 검증된 통합 브랜치가 곧 설치된 버전은 아니다.
 
+## 2026-11-27 — 미커밋 Lifecycle 라벨 가림 수정 이식
+
+- 기존 `fix/lifecycle-label-occlusion` 워크트리의 미커밋 파일 5개를 `de10128c`로 보존했다. 개인 기준 `3b2bff61`에서 작업하던 변경이며 이전 안정판 이식에는 포함되지 않았다.
+- 안정판 fork 기준 `f77aedb3`를 merge한 검증 소스는 `08e6e81e`다. 원본 main은 여전히 `d6b0f71f25a3337ed2fcd09c973cacf67be7baba`임을 실제 원격 조회로 확인했다.
+- 원본의 `placeLabelsWithOutsideReturn` 경로 배치를 유지한 뒤 fork 라벨 보정을 적용했다. showcase 라벨·배경이 skip/self-loop 전환선을 가리면 위치를 옮기거나 품질 오류로 검출한다. standard 프로필과 의도적인 다중 병렬선의 inline 라벨 호환성은 유지한다.
+- 기존 설치 ZIP에 같은 새 브라우저 회귀를 실행하면 가려진 선을 검출하지 못해 기대한 오류 종료 코드 1 대신 0을 반환하며 실패했다. 후보 소스에서는 같은 회귀가 통과했다.
+- 공식 Node 22 / pnpm 12.21.0, macOS 실제 Chrome: 관련 Node 56 통과, 브라우저 6 통과, 패키지·finalize 42 통과 / 2 skip / 실패 0. `pnpm run test:generated` 통과, `scripts/build-zip.sh`로 ZIP 재생성. 변경 범위 공백 검사 통과.
+- 실행: `node scripts/run-tests.mjs --require-files test/lifecycle-layout.test.mjs test/lifecycle-junction.test.mjs test/fork-variants.test.mjs test/core-smoke.test.mjs`; 패키지 검사는 `test/release-package-gates.test.mjs test/finalize-browser-lifecycle.test.mjs`; 브라우저 검사는 `test/fork-lifecycle-label-clearance-browser.test.mjs test/graphic-quality-browser.test.mjs test/lifecycle-note-contrast-browser.test.mjs`를 단일 worker로 실행했다.
+- 전체 root·Code Analysis·Windows는 이번 국소 수정에서 다시 실행하지 않았다. 원격 CI 미실행과 로컬 검증은 구분한다. 원문 로그는 ai-config의 `.local/evidence/archify/lifecycle-label-clearance-20261127/`에 보관한다.
+
 ## 2026-11-27 — 안정판 이식
 
 검증 완료 시점 기록: 이식·독립 검토·최종 전체 검사 완료. 이 검증 시점에는 설치 변경·원격 push를 하지 않았다. 이후 배포·설치 상태는 ai-config gitlink와 실제 설치 링크로 확인한다.
@@ -90,7 +100,7 @@ README GIF SHA256: `3b3a6d867fe0785238653dc518e453db6e18b96a8b61acfe2bed857a668a
 - 실제 Chrome 회귀와 별도로 좁은 화면·1440×900 캡처를 직접 확인했다. 접은 패널에서는 모든 노드·연결·범례가 보인다. 작은 화면에서 펼친 floating 패널이 노드를 가리는 기존 UI 제한은 유지했다.
 - Go·Rust·ffmpeg는 임시 격리 도구로 준비했고 시스템 PATH·설치본 설정은 변경하지 않았다.
 - 공백 검사의 main 대비 유일한 fork 진단은 이전 개인 기준에도 있던 `fork/sigils.mjs` EOF 빈 줄이다. 원본 vendor/fixture의 기존 공백 진단도 범위 밖으로 보존했다. 신규 공백 진단을 추가하지 않았다.
-- 로컬 원문 로그·캡처는 작업 공간 옆 `../upstream-main-port-evidence/`에 보관한다. 이 폴더는 원격 저장소에 포함하지 않는다. 영구 기록은 본 문서의 SHA·명령·결과다.
+- 로컬 원문 로그·캡처는 `/Users/chanj/dev/personal/ai-config/.local/evidence/archify/upstream-main-port-20261127/`에 보관한다. 임시 워크트리 정리 시 19개 파일의 SHA256 동일성을 확인해 이동했다. 이 폴더는 원격 저장소에 포함하지 않는다. 영구 기록은 본 문서의 SHA·명령·결과다.
 
 
 <details>
