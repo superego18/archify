@@ -9,7 +9,7 @@
 
 ## 2026-11-27 — 안정판 이식
 
-상태: 이식·독립 검토·최종 전체 검사 완료. 설치 변경·원격 push 없음.
+검증 완료 시점 기록: 이식·독립 검토·최종 전체 검사 완료. 이 검증 시점에는 설치 변경·원격 push를 하지 않았다. 이후 배포·설치 상태는 ai-config gitlink와 실제 설치 링크로 확인한다.
 
 - 사용자 결정: 앞으로 안정판 main으로 통합. 종전 upstream/dev 정기 병합 규칙을 변경한다.
 - 개인 기준·복귀 지점: `3b2bff6131836d0da056b25e8e53aa2452d36a7b`.
@@ -53,7 +53,7 @@
 
 기준 검사: `node --test test/fork-bidirectional.test.mjs test/fork-node-note.test.mjs test/fork-boundary-note.test.mjs test/fork-facets.test.mjs test/fork-variants.test.mjs test/fork-shortcuts.test.mjs test/fork-node-image.test.mjs test/fork-text-size.test.mjs test/workflow-spacing.test.mjs`.
 
-현재 설치는 개인 기준 커밋을 유지한다. 검증 대상 코드는 위 통합 커밋과 동일하다. 이 문서의 후속 커밋은 SHA·검증 기록만 갱신하며 런타임·생성물을 바꾸지 않는다.
+검증 완료 당시 설치는 개인 기준 커밋을 유지했다. 검증 대상 코드는 위 통합 커밋과 동일하다. 이 문서의 후속 커밋은 SHA·검증 기록만 갱신하며 런타임·생성물을 바꾸지 않는다.
 
 ### 이식 과정의 판단과 회귀
 
